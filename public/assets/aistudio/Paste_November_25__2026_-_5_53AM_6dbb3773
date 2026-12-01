@@ -1,0 +1,1222 @@
+# MASTER PROMPT — RESEARCHLENS
+
+## A Comparative Analysis of Research Papers Using an Evidence-Based Framework
+
+Act as a **Senior Full-Stack Software Engineer, AI/ML Engineer, NLP Researcher, Database Architect, UI/UX Designer, and Quality Assurance Engineer**.
+
+Your responsibility is to design, develop, test, and deliver a complete, professional, fully functional web application named:
+
+**ResearchLens: A Comparative Analysis of Research Papers Using an Evidence-Based Framework**
+
+Build this application from the ground up. Do not deliver only a UI design, static HTML page, frontend prototype, incomplete code snippets, or a basic PDF summarizer.
+
+I require a complete working application with a proper frontend, backend, database, PDF-processing pipeline, NLP-based information extraction, evidence verification, paper comparison, and report generation.
+
+The most important priority is **accuracy, evidence traceability, and reliable research-paper comparison**.
+
+---
+
+# 1. PROJECT OBJECTIVE
+
+ResearchLens is an intelligent research-paper analysis platform that helps students, researchers, and academicians understand and compare multiple research papers systematically.
+
+The application must allow users to:
+
+1. Upload multiple research-paper PDFs.
+2. Extract text and relevant information from each paper.
+3. Identify important research characteristics.
+4. Extract evidence supporting every identified characteristic.
+5. Display page numbers and supporting text for extracted information.
+6. Compare multiple research papers using a structured evidence-based framework.
+7. Identify similarities, differences, research gaps, and limitations.
+8. Generate an evidence-based comparison matrix.
+9. Visualize the comparison results.
+10. Export the analysis as a downloadable report.
+
+The application must prioritize verifiable information from the uploaded research papers.
+
+**Never generate unsupported research findings or invent citations, page numbers, datasets, methodologies, or experimental results.**
+
+---
+
+# 2. TECHNOLOGY STACK
+
+Use a practical, maintainable architecture suitable for a computer science academic project.
+
+### Backend
+
+- Python
+- Flask
+- Flask Blueprints for modular API organization
+- SQLAlchemy
+- PyMuPDF (`fitz`) for PDF extraction
+- Sentence Transformers for semantic similarity
+- Scikit-learn for relevant NLP and similarity operations
+- NumPy and Pandas where appropriate
+
+### Frontend
+
+- HTML5
+- CSS3
+- JavaScript
+- Bootstrap 5 or a similarly suitable responsive framework
+- Chart.js for visualizations where appropriate
+
+Use reusable components and separate frontend logic from backend processing.
+
+### Database
+
+Prefer SQLite for straightforward local installation and persistent storage.
+
+Use SQLAlchemy so the database can be migrated to PostgreSQL or MySQL later.
+
+### Development Environment
+
+- Windows 10/11
+- Visual Studio Code
+- Python virtual environment
+- Google Chrome
+
+Avoid unnecessary technologies and complicated infrastructure.
+
+The application should run locally without requiring a paid API.
+
+---
+
+# 3. CORE APPLICATION MODULES
+
+Implement the following modules as working features.
+
+## Module 1: User Authentication
+
+Create a professional authentication system.
+
+## MODULE 1 — PROFESSIONAL USER AUTHENTICATION
+
+Implement a complete, secure and functional authentication system for ResearchLens using Flask.
+
+### 1. Login Page Design
+
+Create a modern, minimal and professional login page.
+
+Display:
+
+- ResearchLens logo and branding.
+- Welcome message: "Welcome Back to ResearchLens".
+- A prominent **Continue with Google** button, only if genuine Google authentication is configured and working.
+- An OR divider.
+- Email address field.
+- Password field with show/hide functionality.
+- Sign In button.
+- Forgot Password option.
+- Create Account link.
+
+### 2. Google Sign-In
+
+I prefer an easy Google sign-in experience.
+
+However, I do not want Google Cloud configuration, OAuth credentials, or API secrets to be mandatory for the initial application setup.
+
+Therefore:
+
+- Do not make Google authentication a mandatory dependency.
+- Do not create a fake Google login button.
+- Do not simulate Google's account chooser.
+- Do not hardcode Google accounts.
+- Do not pretend that Google authentication is working without valid credentials.
+
+If genuine Google authentication can be implemented through an approved authentication provider with minimal configuration, keep it as an optional future integration.
+
+If Google authentication is not configured, display the email login option normally.
+
+### 3. Email Authentication
+
+Implement fully functional email/password authentication.
+
+Registration must include:
+
+- Full name.
+- Email address.
+- Password.
+- Confirm password.
+- Create Account button.
+- Link to the login page.
+
+Login must support:
+
+- Email address.
+- Password.
+- Sign In button.
+
+Requirements:
+
+- Hash passwords securely using Werkzeug.
+- Prevent duplicate email registrations.
+- Validate email format.
+- Enforce reasonable password requirements.
+- Display clear validation and error messages.
+- Create a secure authenticated session after successful login.
+- Redirect authenticated users to the dashboard.
+
+### 4. Forgot Password
+
+Implement a secure password-reset workflow.
+
+If email delivery is not configured, explain the configuration requirement clearly. Do not claim that password-reset emails are being sent when no email service is configured.
+
+### 5. Session and Security
+
+Implement:
+
+- Secure session management.
+- Logout.
+- Protected routes.
+- Session expiration.
+- CSRF protection.
+- Secure cookie settings.
+- Password hashing.
+- User-level data isolation.
+- Prevention of unauthorized dashboard access.
+
+### 6. Database
+
+Create a proper Users table containing:
+
+- User ID.
+- Full name.
+- Email.
+- Password hash.
+- Account creation date.
+- Last login date.
+- Account status.
+
+Never store plain-text passwords.
+
+### 7. Admin Dashboard
+
+Provide an administrator-only dashboard with:
+
+- Registered users.
+- User email addresses.
+- Registration dates.
+- Last login.
+- Login activity.
+- Successful and failed login attempts, where recorded.
+
+Protect administrator access using a secure role-based authorization system. Never make every registered user an administrator.
+
+### 8. Implementation Requirements
+
+Use Flask, SQLAlchemy and SQLite.
+
+Keep authentication logic separate from the main application routes.
+
+Make sure registration, login, logout, session persistence and protected pages actually work.
+
+The application must work locally without Google Cloud credentials or paid authentication services.
+
+Do not leave non-functional buttons or simulated authentication features.
+
+Test the complete authentication workflow before declaring it complete.
+The application must remain usable through normal email authentication if Google OAuth credentials are not configured.
+
+## Module 2: Dashboard
+
+Create a professional dashboard containing:
+
+- Total uploaded papers.
+- Total analyzed papers.
+- Total comparison sessions.
+- Recent research activity.
+- Recently uploaded papers.
+- Recent comparison reports.
+- Quick access to upload and comparison features.
+
+All displayed statistics must come from actual database records.
+
+Do not use fabricated dashboard statistics.
+
+## Module 3: Research Paper Upload
+
+Allow users to upload multiple PDF research papers.
+
+Requirements:
+
+- Support PDF files.
+- Validate file extensions and file content.
+- Set a reasonable file-size limit.
+- Support multiple-file selection.
+- Show upload progress where possible.
+- Display uploaded filenames.
+- Prevent duplicate or invalid uploads.
+- Store uploaded files safely.
+- Associate uploaded papers with the correct user.
+- Maintain paper metadata.
+
+Extract available metadata such as:
+
+- Paper title.
+- Authors.
+- Publication year.
+- Abstract.
+- Number of pages.
+
+Do not assume that all PDFs contain complete or correctly formatted metadata.
+
+Allow users to correct metadata when automatic extraction is uncertain.
+
+## Module 4: PDF Text Extraction
+
+Use PyMuPDF to extract text from uploaded research papers.
+
+Requirements:
+
+- Extract text page by page.
+- Preserve page numbering.
+- Maintain a relationship between extracted text and its original page.
+- Clean unnecessary whitespace and formatting artifacts.
+- Handle multi-column layouts as reliably as possible.
+- Detect empty or image-based PDFs.
+- Report extraction failures clearly.
+
+For scanned PDFs, identify the absence of extractable text.
+
+If OCR is supported, implement it as a separate optional processing capability and document its dependencies.
+
+Never silently treat an image-only PDF as a successfully extracted text document.
+
+Store the extracted text in an organized and persistent format.
+
+## Module 5: Research Information Extraction
+
+This is one of the most important modules.
+
+Extract the following research characteristics from each uploaded paper:
+
+1. Research Objective
+2. Research Problem
+3. Research Questions
+4. Research Hypothesis, if available
+5. Research Methodology
+6. Research Design
+7. Dataset Used
+8. Dataset Size
+9. Data Collection Method
+10. Algorithms or Models Used
+11. Tools and Technologies
+12. Evaluation Metrics
+13. Experimental Results
+14. Key Findings
+15. Research Contributions
+16. Limitations
+17. Future Research Directions
+
+### Extraction Requirements
+
+Use a combination of:
+
+- Section-heading detection.
+- Text preprocessing.
+- Rule-based extraction.
+- NLP techniques.
+- Semantic similarity.
+- Sentence-level evidence matching.
+
+Do not rely entirely on keyword matching.
+
+The extraction engine should recognize that research papers use different terminology and section structures.
+
+For example:
+
+- "Research Objective"
+- "Study Objective"
+- "Aim of the Study"
+
+These may describe the same research characteristic.
+
+However, similar terminology does not automatically mean identical content.
+
+The system must distinguish between information explicitly stated in the paper and information inferred by the extraction algorithm.
+
+### Missing Information
+
+If a paper does not contain a particular field, display:
+
+"Not explicitly reported in the paper."
+
+If the extraction system cannot confidently identify the information, display:
+
+"Could not be reliably extracted. Manual verification required."
+
+Never fill missing information with invented content.
+
+---
+
+# 4. EVIDENCE-BASED EXTRACTION SYSTEM
+
+This is the defining feature of ResearchLens.
+
+Every extracted research characteristic should have supporting evidence wherever available.
+
+For each extracted field, store:
+
+- Extracted value.
+- Supporting evidence sentence or text passage.
+- PDF page number.
+- Section heading, if identified.
+- Extraction method.
+- Confidence or verification status.
+- Original paper identifier.
+
+### Evidence Display
+
+When a user clicks an extracted characteristic, display:
+
+**Research Objective**
+
+Extracted information:
+[Extracted objective]
+
+Supporting evidence:
+[Relevant sentence or paragraph from the original paper]
+
+Source:
+Page 4 — Research Objectives
+
+Verification:
+Supported / Needs Review / Not Found
+
+Where technically feasible, allow the user to open the corresponding page in a PDF viewer.
+
+### Important Rules
+
+1. Evidence must originate from the uploaded PDF.
+2. Page references must correspond to the actual PDF page.
+3. Evidence text must not be fabricated.
+4. A confidence score must not be presented as proof of factual correctness.
+5. Semantic similarity must not be treated as factual verification.
+6. Inferred information must be labelled as inferred.
+7. Missing evidence must remain missing.
+8. Users should be able to manually verify or correct extracted information.
+
+The evidence system must make it possible to trace a comparison result back to its original research paper.
+
+---
+
+# 5. MODULE 6: RESEARCH PAPER COMPARISON ENGINE
+
+Allow users to select at least two research papers for comparison.
+
+Compare the selected papers using the following characteristics:
+
+| Research Characteristic | Comparison                                |
+| ----------------------- | ----------------------------------------- |
+| Research Objective      | Compare research objectives               |
+| Research Problem        | Compare identified problems               |
+| Research Questions      | Compare research questions                |
+| Methodology             | Compare research approaches               |
+| Dataset                 | Compare datasets and their sizes          |
+| Algorithms              | Compare models and algorithms             |
+| Evaluation Metrics      | Compare evaluation methods                |
+| Results                 | Compare reported findings                 |
+| Contributions           | Compare research contributions            |
+| Limitations             | Identify common and different limitations |
+| Future Scope            | Compare suggested future directions       |
+
+### Comparison Engine Requirements
+
+The comparison engine must:
+
+- Compare extracted information across selected papers.
+- Identify similarities.
+- Identify differences.
+- Highlight missing information.
+- Identify conflicting findings where supported by the source.
+- Preserve supporting evidence and page references.
+- Avoid treating missing information as a difference in research findings.
+
+Use NLP and semantic similarity where appropriate.
+
+A similarity score must be clearly defined and explained.
+
+Do not present a similarity percentage as an overall measure of research quality or scientific validity.
+
+### Comparison Output
+
+Generate a structured comparison table.
+
+Example:
+
+| Characteristic | Paper 1         | Paper 2         | Paper 3         |
+| -------------- | --------------- | --------------- | --------------- |
+| Objective      | Extracted value | Extracted value | Extracted value |
+| Methodology    | Extracted value | Extracted value | Extracted value |
+| Dataset        | Extracted value | Extracted value | Extracted value |
+| Evaluation     | Extracted value | Extracted value | Extracted value |
+| Limitations    | Extracted value | Extracted value | Extracted value |
+
+Each cell must provide access to its supporting evidence.
+
+Allow users to select and deselect comparison characteristics.
+
+The comparison interface must remain readable even when several papers are selected.
+
+---
+
+# 6. MODULE 7: RESEARCH GAP AND PATTERN IDENTIFICATION
+
+Develop a research-gap identification module based on evidence from the selected papers.
+
+Identify possible patterns such as:
+
+- Commonly used methodologies.
+- Frequently used datasets.
+- Repeated limitations.
+- Underexplored research areas.
+- Differences in evaluation approaches.
+- Research questions that remain insufficiently addressed.
+- Opportunities for future research.
+
+### Critical Requirement
+
+Do not claim that a research gap exists merely because one paper does not mention a topic.
+
+Distinguish between:
+
+1. An explicitly stated research gap.
+2. A recurring limitation across selected papers.
+3. A potential gap inferred from the comparison.
+4. An area requiring further literature review.
+
+Every identified gap must include the supporting papers and relevant evidence.
+
+Clearly label automatically inferred research gaps as suggestions requiring human verification.
+
+---
+
+# 7. MODULE 8: VISUALIZATION DASHBOARD
+
+Create meaningful visualizations based on actual extracted data.
+
+Possible visualizations:
+
+- Methodology distribution.
+- Dataset comparison.
+- Algorithm usage.
+- Evaluation metric distribution.
+- Research publication timeline, when metadata is available.
+- Similarity between selected papers.
+- Common research limitations.
+- Research characteristic coverage.
+
+Use Chart.js or another suitable visualization library.
+
+Requirements:
+
+- Charts must use actual stored data.
+- Provide understandable labels.
+- Include useful tooltips.
+- Handle missing data properly.
+- Avoid misleading visualizations.
+
+Do not display charts with fabricated values.
+
+---
+
+# 8. MODULE 9: REPORT GENERATION AND EXPORT
+
+Allow users to export comparison results.
+
+Support suitable formats such as:
+
+- PDF.
+- CSV.
+- Excel, if practical.
+
+The generated report should contain:
+
+1. Project title.
+2. Selected research papers.
+3. Paper metadata.
+4. Research characteristic comparison.
+5. Evidence references.
+6. Similarities and differences.
+7. Research-gap observations.
+8. Visualizations, where appropriate.
+9. Missing-information summary.
+10. Generation date.
+
+The report must preserve page references and evidence traceability.
+
+Use a professional academic-report layout.
+
+---
+
+# 9. DATABASE AND DATA MANAGEMENT
+
+Create an appropriate relational database structure.
+
+Consider the following entities:
+
+- Users.
+- Research papers.
+- Paper metadata.
+- Extracted page text.
+- Extracted research characteristics.
+- Evidence references.
+- Comparison sessions.
+- Comparison results.
+- Research-gap observations.
+- Generated reports.
+- User activity logs, where appropriate.
+
+Use proper:
+
+- Primary keys.
+- Foreign keys.
+- Relationships.
+- Constraints.
+- Indexes where beneficial.
+
+Ensure that:
+
+- Each user can access only their own private records.
+- Uploaded papers remain associated with their owners.
+- Extracted results can be retrieved.
+- Comparison history is persistent.
+- Existing records are not accidentally overwritten.
+- File deletion is handled safely.
+
+Use database migrations or a safe schema-initialization process.
+
+Never delete an existing database simply to initialize the application.
+
+---
+
+# 10. USER INTERFACE AND DESIGN REQUIREMENTS
+
+Create a professional, modern academic research-analysis platform.
+
+The application should look like a genuine research software product.
+
+### Required Pages
+
+1. Landing Page.
+2. Registration Page.
+3. Login Page.
+4. Dashboard.
+5. Research Paper Upload.
+6. Paper Library / Paper Management.
+7. Paper Details.
+8. Extraction Results.
+9. Evidence Verification.
+10. Research Comparison.
+11. Research Gap Analysis.
+12. Visualization Dashboard.
+13. Report Export.
+14. User Profile and Settings.
+
+### Design Direction
+
+Use:
+
+- Minimal and professional design.
+- Consistent colour palette.
+- Modern typography.
+- Clear navigation.
+- Proper spacing.
+- Clean cards and tables.
+- Appropriate icons.
+- Subtle animations.
+- Clear visual hierarchy.
+
+Avoid:
+
+- Overcrowded dashboards.
+- Excessive gradients.
+- Unnecessary animations.
+- Decorative elements that reduce readability.
+- Fake statistics.
+- Non-functional buttons.
+
+### Responsive Design
+
+The application must work on:
+
+- Windows laptops.
+- Desktop browsers.
+- Android mobile phones.
+- Google Chrome.
+- Different screen sizes.
+
+Make comparison tables, charts, navigation, upload forms, and PDF evidence interfaces usable on mobile devices.
+
+---
+
+# 11. SECURITY REQUIREMENTS
+
+Implement appropriate security practices.
+
+Include:
+
+- Secure password hashing.
+- Session security.
+- Protected routes.
+- User-level data access control.
+- Input validation.
+- File-type validation.
+- File-size restrictions.
+- Secure file storage.
+- CSRF protection where applicable.
+- Secure environment-variable management.
+- Safe error handling.
+
+Do not expose:
+
+- Passwords.
+- Secret keys.
+- Database credentials.
+- Private user documents.
+- Internal stack traces to normal users.
+
+Store configuration in environment variables.
+
+Provide a `.env.example` file.
+
+Never commit the actual `.env` file.
+
+---
+
+# 12. APPLICATION ARCHITECTURE
+
+Use a modular Flask architecture.
+
+Organize the project into logical modules, such as:
+
+- Authentication.
+- Dashboard.
+- PDF processing.
+- Text extraction.
+- NLP processing.
+- Research information extraction.
+- Evidence matching.
+- Similarity calculation.
+- Comparison engine.
+- Research-gap analysis.
+- Database management.
+- Report generation.
+- API routes.
+
+Keep business logic separate from route handlers.
+
+Avoid placing the entire application inside one Python file.
+
+Use reusable functions and services.
+
+Create additional files only when necessary.
+
+The project must be easy to understand, debug, maintain, and extend.
+
+---
+
+# 13. TESTING AND ACADEMIC EVALUATION
+
+ResearchLens is an academic computer science project. Its technical correctness and evaluation methodology are important.
+
+Create meaningful automated tests.
+
+### Functional Testing
+
+Verify:
+
+- User registration and login.
+- Logout.
+- Protected routes.
+- PDF upload.
+- Invalid PDF rejection.
+- Multiple PDF uploads.
+- PDF text extraction.
+- Page-number preservation.
+- Metadata extraction.
+- Research characteristic extraction.
+- Evidence matching.
+- Missing-field handling.
+- Similarity calculations.
+- Multi-paper comparison.
+- Research-gap identification.
+- Report generation.
+- Database persistence.
+- User data isolation.
+
+### Academic Evaluation Metrics
+
+Provide an evaluation framework for:
+
+**1. Field-Level Extraction Precision, Recall and F1 Score**
+
+Compare extracted research characteristics against manually annotated reference data.
+
+**2. Evidence Citation-Span Accuracy**
+
+Measure whether the extracted evidence correctly supports the corresponding information.
+
+**3. Agreement with Manual Annotations**
+
+Compare system outputs with human-verified annotations.
+
+**4. Semantic Similarity Evaluation**
+
+Assess whether similarity scores meaningfully represent relationships between research-paper content.
+
+**5. Missing-Field Detection**
+
+Evaluate whether fields absent from a paper are correctly identified as missing.
+
+Create suitable evaluation scripts and a documented annotation format.
+
+Do not invent evaluation results.
+
+If the evaluation has not been performed, report it as pending.
+
+Clearly distinguish between:
+
+- Automated test results.
+- Manually verified results.
+- Experimental evaluation results.
+- Planned evaluation.
+
+---
+
+# 14. DATASET REQUIREMENTS
+
+Use legally accessible open-access research papers for testing.
+
+Start with a manageable collection from a clearly defined research domain.
+
+Provide a sample manifest containing:
+
+- Paper ID.
+- Paper title.
+- Authors.
+- Publication year.
+- Research domain.
+- PDF filename.
+- Source URL, where available.
+- Licence information, where available.
+
+Respect copyright and licensing conditions.
+
+Do not redistribute copyrighted research papers without permission.
+
+Clearly distinguish sample documents from user-uploaded documents.
+
+Do not claim that a dataset is representative of all academic research unless this has been established.
+
+---
+
+# 15. PERFORMANCE AND RELIABILITY
+
+The application should:
+
+- Process PDFs efficiently.
+- Handle multiple documents without crashing.
+- Provide progress indicators for longer operations.
+- Avoid unnecessary repeated processing.
+- Store reusable extraction results.
+- Handle malformed PDFs.
+- Handle empty documents.
+- Handle extraction failures.
+- Provide useful logs for debugging.
+- Display understandable errors to users.
+
+For large documents, consider background processing only if it provides a real benefit and can be implemented reliably.
+
+Do not add complicated infrastructure unnecessarily.
+
+---
+
+# 16. WINDOWS STARTUP AND SHUTDOWN AUTOMATION
+
+This is a mandatory requirement.
+
+I use Windows and Visual Studio Code.
+
+I want the application to run through simple batch files.
+
+Create the following files in the root project directory:
+
+### `start.bat`
+
+When I double-click `start.bat`, it must:
+
+1. Check whether Python is installed.
+2. Create a virtual environment if it does not exist.
+3. Activate the virtual environment.
+4. Install required dependencies if necessary.
+5. Check whether `.env` exists.
+6. Display a clear message if required configuration is missing.
+7. Initialize the database safely.
+8. Start the Flask application.
+9. Open Google Chrome automatically using the local application URL.
+10. Display the local URL in the terminal.
+11. Keep the application running.
+12. Display understandable errors if startup fails.
+
+Avoid starting duplicate server instances.
+
+If Chrome is unavailable, display the URL so I can open it manually.
+
+### `stop.bat`
+
+When I double-click `stop.bat`, it must:
+
+1. Stop the ResearchLens application safely.
+2. Stop only processes belonging to this application where possible.
+3. Avoid terminating unrelated Python applications.
+4. Preserve uploaded PDFs.
+5. Preserve database records.
+6. Avoid deleting application files or user data.
+
+The application should not require me to manually enter several terminal commands every time I want to use it.
+
+---
+
+# 17. MOBILE ACCESS THROUGH THE SAME NETWORK
+
+I also want to access ResearchLens from my Android phone.
+
+If my laptop and phone are connected to the same Wi-Fi network:
+
+- Allow the Flask server to listen on the appropriate local network interface.
+- Display the laptop's LAN access URL.
+- Configure safe local network access.
+- Ensure responsive mobile layouts.
+- Explain any Windows Firewall permission required.
+
+Do not expose the application publicly by default.
+
+Local network access must not bypass authentication or user-level authorization.
+
+---
+
+# 18. PROJECT FOLDER STRUCTURE
+
+Create a complete, organized project folder.
+
+Use the following as the initial structure. Adjust it when technically necessary.
+
+```text
+ResearchLens/
+│
+├── README.md
+├── requirements.txt
+├── .env.example
+├── .gitignore
+├── start.bat
+├── stop.bat
+│
+├── backend/
+│   └── app/
+│       ├── __init__.py
+│       ├── main.py
+│       │
+│       ├── api/
+│       │   └── routes.py
+│       │
+│       ├── core/
+│       │   └── config.py
+│       │
+│       ├── auth/
+│       │
+│       ├── models/
+│       │
+│       ├── pdf_processing/
+│       │   └── pdf_extractor.py
+│       │
+│       ├── nlp/
+│       │   ├── text_cleaner.py
+│       │   └── field_extractor.py
+│       │
+│       ├── evidence/
+│       │   └── evidence_matcher.py
+│       │
+│       ├── comparison/
+│       │
+│       ├── research_gap/
+│       │
+│       ├── reports/
+│       │
+│       ├── storage/
+│       │
+│       └── database/
+│
+├── frontend/
+│   ├── templates/
+│   └── static/
+│       ├── css/
+│       ├── js/
+│       └── images/
+│
+├── data/
+│   ├── uploads/
+│   ├── processed/
+│   ├── results/
+│   └── sample_manifest.csv
+│
+├── tests/
+│   ├── test_auth.py
+│   ├── test_pdf_extraction.py
+│   ├── test_evidence.py
+│   ├── test_comparison.py
+│   └── test_reports.py
+│
+└── documentation/
+    ├── PROJECT_REPORT.md
+    ├── TECHNICAL_DOCUMENTATION.md
+    ├── DATASET_DOCUMENTATION.md
+    └── EVALUATION_DOCUMENTATION.md
+```
+
+Create additional files only when necessary.
+
+Do not leave empty modules or placeholder files for core functionality.
+
+---
+
+# 19. DOCUMENTATION
+
+Provide complete documentation.
+
+### README.md
+
+Explain:
+
+- Project overview.
+- Main features.
+- Technology stack.
+- Prerequisites.
+- Installation.
+- First-time setup.
+- How to start the application.
+- How to stop the application.
+- How to access it from a mobile phone.
+- Environment configuration.
+- Database location.
+- Troubleshooting.
+
+### TECHNICAL_DOCUMENTATION.md
+
+Explain:
+
+- Application architecture.
+- Backend modules.
+- Frontend structure.
+- Database design.
+- PDF extraction pipeline.
+- NLP extraction pipeline.
+- Evidence matching.
+- Similarity calculations.
+- Comparison engine.
+- API endpoints.
+
+### PROJECT_REPORT.md
+
+Include:
+
+- Abstract.
+- Introduction.
+- Problem statement.
+- Objectives.
+- Existing system.
+- Proposed system.
+- System architecture.
+- Methodology.
+- Implementation.
+- Results.
+- Limitations.
+- Future scope.
+- Conclusion.
+
+Do not fabricate implementation results.
+
+### EVALUATION_DOCUMENTATION.md
+
+Explain:
+
+- Evaluation dataset.
+- Manual annotation process.
+- Extraction metrics.
+- Evidence accuracy metrics.
+- Testing methodology.
+- Experimental results, only when actually measured.
+
+---
+
+# 20. FINAL DELIVERY REQUIREMENTS
+
+I do not want only source-code snippets or instructions.
+
+I require the actual complete project.
+
+Deliver:
+
+1. Complete ResearchLens project folder.
+2. All frontend files.
+3. All backend files.
+4. Database implementation.
+5. PDF extraction and NLP modules.
+6. Evidence-based extraction system.
+7. Comparison engine.
+8. Research-gap analysis.
+9. Report generation.
+10. Tests.
+11. Documentation.
+12. `requirements.txt`.
+13. `.env.example`.
+14. `.gitignore`.
+15. `start.bat`.
+16. `stop.bat`.
+17. A complete downloadable ZIP file.
+
+### ZIP REQUIREMENTS
+
+Create:
+
+`ResearchLens_Complete_Project.zip`
+
+The ZIP must contain the complete project with all necessary source files and configuration.
+
+Before delivering:
+
+- Verify that the ZIP file exists.
+- Verify that it can be opened.
+- Verify that all required files are included.
+- Verify that no essential backend or frontend files are missing.
+- Exclude `.venv`, cache files, temporary files, actual secrets, and unnecessary large files.
+- Do not include confidential user documents.
+- Include a sample database only if it contains safe demonstration data.
+
+Provide the actual downloadable ZIP link.
+
+Do not provide an invented or unverified download link.
+
+If the development platform cannot create or attach ZIP files, clearly state that limitation. Never claim that a ZIP was generated when it was not.
+
+---
+
+# 21. FINAL QUALITY CHECK
+
+Before declaring the project complete, perform a full review.
+
+Check:
+
+- Does the application start successfully?
+- Does registration and login work?
+- Can users upload PDFs?
+- Does PDF extraction work?
+- Are page numbers preserved?
+- Are research characteristics extracted?
+- Is supporting evidence displayed?
+- Are missing fields handled correctly?
+- Can multiple papers be compared?
+- Are similarities and differences meaningful?
+- Are research-gap observations traceable?
+- Can reports be exported?
+- Is the database persistent?
+- Does the mobile interface work?
+- Does `start.bat` work?
+- Does `stop.bat` work?
+- Are the dependencies documented?
+- Are all important tests executed?
+
+Provide a final testing report with:
+
+| Component             | Status                   | Remarks       |
+| --------------------- | ------------------------ | ------------- |
+| Frontend              | Pass / Fail / Not Tested | Actual result |
+| Backend               | Pass / Fail / Not Tested | Actual result |
+| Database              | Pass / Fail / Not Tested | Actual result |
+| Authentication        | Pass / Fail / Not Tested | Actual result |
+| PDF Processing        | Pass / Fail / Not Tested | Actual result |
+| NLP Extraction        | Pass / Fail / Not Tested | Actual result |
+| Evidence Matching     | Pass / Fail / Not Tested | Actual result |
+| Comparison Engine     | Pass / Fail / Not Tested | Actual result |
+| Report Generation     | Pass / Fail / Not Tested | Actual result |
+| Mobile Responsiveness | Pass / Fail / Not Tested | Actual result |
+| Startup Script        | Pass / Fail / Not Tested | Actual result |
+| Shutdown Script       | Pass / Fail / Not Tested | Actual result |
+
+Never mark a feature as passed unless it has actually been tested.
+
+---
+
+# 22. DEVELOPMENT INSTRUCTIONS
+
+Follow these rules throughout development:
+
+1. First understand the complete project requirements.
+2. Plan the architecture before implementing features.
+3. Build the backend and frontend together.
+4. Implement actual functionality instead of visual simulations.
+5. Prioritize evidence accuracy over unnecessary AI complexity.
+6. Keep the application modular and maintainable.
+7. Do not fabricate research information.
+8. Do not use fake citations or page references.
+9. Do not hardcode credentials.
+10. Do not leave important functionality incomplete.
+11. Do not remove working features without permission when modifying an existing project.
+12. Do not overwrite existing databases or uploaded papers.
+13. Test each major module before proceeding.
+14. Fix errors before moving to the next stage.
+15. Document configuration requirements clearly.
+16. Do not claim completion without verifying the application.
+
+If an external API or paid service is genuinely necessary, explain why, identify the exact credentials required, and provide a functional alternative wherever practical.
+
+If something cannot be implemented reliably, explain the limitation instead of pretending it works.
+
+---
+
+# 23. EXPECTED RESULT
+
+The final result must be a complete, working research-paper analysis platform.
+
+The intended workflow is:
+
+```text
+User Registration / Login
+          ↓
+       Dashboard
+          ↓
+ Upload Research Papers
+          ↓
+    PDF Processing
+          ↓
+     Text Extraction
+          ↓
+ Research Information Extraction
+          ↓
+ Evidence Identification
+          ↓
+ Evidence Verification
+          ↓
+ Select Papers for Comparison
+          ↓
+ Comparative Analysis
+          ↓
+ Similarity and Difference Analysis
+          ↓
+ Research Gap Identification
+          ↓
+ Visualizations
+          ↓
+ Academic Report Generation
+```
+
+**ResearchLens must be more than a PDF summarizer. It must function as an evidence-based research-paper comparison system.**
+
+Build the application with a professional interface, reliable backend, traceable extraction results, meaningful NLP processing, and a clear academic evaluation framework.
+
+Start by inspecting the development environment and planning the architecture. Then implement the complete application, test it, fix the identified issues, and deliver the verified project ZIP.
+
+Do not stop after generating a plan or frontend preview. Continue until the actual working application and its deliverables are ready.

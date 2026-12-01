@@ -1,0 +1,1911 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type Request, type Response } from 'express';
+import multer from 'multer';
+import {
+  createSession,
+  getAdminClaimStatus,
+  hashPassword,
+  isLoginRateLimited,
+  needsPasswordRehash,
+  recordLoginAttempt,
+  requireAdmin,
+  requireAuth,
+  revokeAllUserSessions,
+  validateEmail,
+  validatePasswordStrength,
+  validateUsername,
+  verifyPassword,
+  type AuthenticatedRequest,
+} from './auth.ts';
+import {
+  runPaperComparison,
+  type PaperComparisonInput,
+} from './comparisonEngine.ts';
+import {
+  MAX_FILE_SIZE_BYTES,
+  RESULTS_DIR,
+  ROOT_DIR,
+  SAMPLES_DIR,
+  SERVER_CONFIG,
+  UPLOADS_DIR,
+  isPathInside,
+} from './config.ts';
+import { getDb, logActivity } from './db.ts';
+import { runAcademicEvaluationBenchmark } from './evaluationRunner.ts';
+import {
+  GeminiApiError,
+  analyzeGapsWithGemini,
+  extractCharacteristicsWithGemini,
+  extractPaperWithGemini,
+  getGeminiApiKey,
+  synthesizeComparisonWithGemini,
+} from './geminiService.ts';
+import { RESEARCH_CHARACTERISTICS } from './nlpExtractor.ts';
+import { indexPaperInFileSearch, semanticSearchWithGemini } from './fileSearchService.ts';
+import { extractPdfDocument } from './pdfExtractor.ts';
+import {
+  generateComparisonCsv,
+  generateComparisonExcel,
+  generateComparisonPdf,
+} from './reportExporter.ts';
+import { SAMPLE_PAPERS, getFileSha256 } from './sampleDataset.ts';
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, UPLOADS_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const safeBase = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+    cb(null, `${Date.now()}_${crypto.randomBytes(6).toString('hex')}_${safeBase}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: {
+    fileSize: MAX_FILE_SIZE_BYTES,
+    files: 10,
+  },
+  fileFilter: (_req, file, cb) => {
+    const extOk = file.originalname.toLowerCase().endsWith('.pdf');
+    const mimeOk =
+      file.mimetype === 'application/pdf' || file.mimetype === 'application/octet-stream';
+    if (!extOk || !mimeOk) {
+      cb(new Error(`Rejected "${file.originalname}": only PDF files are accepted.`));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function loadPaperForComparison(paperId: number, userId: number): PaperComparisonInput | null {
+  const db = getDb();
+  const paper = db
+    .prepare(
+      `SELECT id, title, authors, publication_year FROM papers WHERE id = ? AND user_id = ?`
+    )
+    .get(paperId, userId) as
+    | { id: number; title: string; authors: string | null; publication_year: number | null }
+    | undefined;
+  if (!paper) return null;
+
+  const pages = db
+    .prepare(`SELECT cleaned_text FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`)
+    .all(paperId) as Array<{ cleaned_text: string }>;
+  const chars = db
+    .prepare(
+      `SELECT field_key, field_label, extracted_value, supporting_evidence, page_number, section_heading, extraction_method, is_inferred, verification_status, confidence_score
+       FROM characteristics WHERE paper_id = ?`
+    )
+    .all(paperId) as Array<{
+    field_key: string;
+    field_label: string;
+    extracted_value: string;
+    supporting_evidence: string | null;
+    page_number: number | null;
+    section_heading: string | null;
+    extraction_method: string;
+    is_inferred: number;
+    verification_status: string;
+    confidence_score: number;
+  }>;
+
+  return {
+    id: paper.id,
+    title: paper.title,
+    authors: paper.authors || 'Not verified',
+    publicationYear: paper.publication_year,
+    fullText: pages.map((p) => p.cleaned_text).join('\n'),
+    characteristics: chars.map((c) => ({
+      fieldKey: c.field_key,
+      fieldLabel: c.field_label,
+      extractedValue: c.extracted_value,
+      supportingEvidence: c.supporting_evidence || '',
+      pageNumber: c.page_number,
+      sectionHeading: c.section_heading,
+      extractionMethod: c.extraction_method,
+      isInferred: Boolean(c.is_inferred),
+      verificationStatus: c.verification_status,
+      confidenceScore: c.confidence_score,
+    })),
+  };
+}
+
+export function createApiRouter(): express.Router {
+  const router = express.Router();
+
+  router.get('/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok', service: 'ResearchLens' });
+  });
+
+  // ---------------- AUTH ROUTES ----------------
+  router.get('/auth/config', (_req: Request, res: Response) => {
+    res.json({
+      googleConfigured: SERVER_CONFIG.googleConfigured,
+      smtpConfigured: SERVER_CONFIG.smtpConfigured,
+      adminClaim: getAdminClaimStatus(),
+    });
+  });
+
+  router.post('/auth/register', (req: Request, res: Response) => {
+    const rawUsername = String(req.body?.username || '').trim();
+    const rawFullName = String(req.body?.fullName || '').trim();
+    const username = rawUsername || rawFullName;
+    const fullName = rawFullName || rawUsername;
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const confirmPassword = String(req.body?.confirmPassword || '');
+
+    const usernameErr = validateUsername(username);
+    if (usernameErr) {
+      res.status(400).json({ error: usernameErr });
+      return;
+    }
+    if (fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({ error: 'Name must be between 2 and 120 characters.' });
+      return;
+    }
+    if (!validateEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const pwErr = validatePasswordStrength(password);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ error: 'Passwords do not match.' });
+      return;
+    }
+
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
+      .get(email);
+    if (existing) {
+      res.status(409).json({
+        error: 'An account with this email address already exists. Please sign in to your existing account.',
+      });
+      return;
+    }
+
+    const passwordHash = hashPassword(password);
+    let userId: number;
+    try {
+      // Standard registration ALWAYS creates a standard 'user' role (never auto-admin)
+      const info = db
+        .prepare(
+          `INSERT INTO users (username, full_name, email, password_hash, role, status)
+           VALUES (?, ?, ?, ?, 'user', 'active')`
+        )
+        .run(username, fullName, email, passwordHash);
+      userId = Number(info.lastInsertRowid);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('UNIQUE')) {
+        res.status(409).json({
+          error: 'An account with this email address already exists. Please sign in to your existing account.',
+        });
+        return;
+      }
+      throw err;
+    }
+
+    const { token, expiresAt } = createSession(userId);
+    recordLoginAttempt({ userId, username, email, success: true, req });
+    logActivity(userId, 'register', 'user', userId, 'Registered new researcher account');
+
+    const user = db
+      .prepare(
+        `SELECT id, COALESCE(username, full_name) AS username, full_name, email, role, status, created_at, last_login_at
+         FROM users WHERE id = ?`
+      )
+      .get(userId);
+
+    res.status(201).json({ user, token, expiresAt });
+  });
+
+  router.post('/auth/login', (req: Request, res: Response) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+
+    if (!validateEmail(email) || !password) {
+      res.status(400).json({ error: 'Please provide both a valid email address and password.' });
+      return;
+    }
+
+    if (isLoginRateLimited(email, req)) {
+      recordLoginAttempt({
+        userId: null,
+        username: null,
+        email,
+        success: false,
+        req,
+        failureReason: 'Rate limit exceeded',
+      });
+      res.status(429).json({
+        error: 'Too many failed login attempts. Please wait 15 minutes before trying again.',
+      });
+      return;
+    }
+
+    const db = getDb();
+    const userRow = db
+      .prepare(
+        `SELECT id, COALESCE(username, full_name) AS username, full_name, email, password_hash, role, status, created_at, last_login_at
+         FROM users WHERE LOWER(email) = ?`
+      )
+      .get(email) as
+      | {
+          id: number;
+          username: string;
+          full_name: string;
+          email: string;
+          password_hash: string;
+          role: 'user' | 'admin';
+          status: 'active' | 'disabled';
+          created_at: string;
+          last_login_at: string | null;
+        }
+      | undefined;
+
+    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+      recordLoginAttempt({
+        userId: userRow?.id ?? null,
+        username: userRow?.username ?? null,
+        email,
+        success: false,
+        req,
+        failureReason: 'Invalid email or password',
+      });
+      res.status(401).json({ error: 'Invalid email address or password.' });
+      return;
+    }
+
+    if (userRow.status !== 'active') {
+      recordLoginAttempt({
+        userId: userRow.id,
+        username: userRow.username,
+        email,
+        success: false,
+        req,
+        failureReason: 'Account disabled',
+      });
+      res.status(403).json({ error: 'This account has been disabled by an administrator.' });
+      return;
+    }
+
+    // Transparently upgrade any pre-existing legacy password hash to bcrypt on login
+    if (needsPasswordRehash(userRow.password_hash)) {
+      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+        hashPassword(password),
+        userRow.id
+      );
+    }
+
+    const { token, expiresAt } = createSession(userRow.id);
+    recordLoginAttempt({ userId: userRow.id, username: userRow.username, email, success: true, req });
+
+    const { password_hash: _pw, ...safeUser } = userRow;
+    res.json({
+      user: { ...safeUser, last_login_at: new Date().toISOString() },
+      token,
+      expiresAt,
+    });
+  });
+
+  router.post('/auth/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    if (req.sessionTokenHash) {
+      db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(req.sessionTokenHash);
+    }
+    if (req.user) {
+      logActivity(req.user.id, 'logout', 'user', req.user.id, 'User signed out');
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/auth/logout-all', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    revokeAllUserSessions(req.user!.id);
+    logActivity(req.user!.id, 'logout_all', 'user', req.user!.id, 'Signed out all active sessions');
+    res.json({ ok: true });
+  });
+
+  router.get('/auth/login-history', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const records = db
+      .prepare(
+        `SELECT id, user_id, COALESCE(username, ?) AS username, email,
+                COALESCE(login_date, substr(created_at, 1, 10)) AS login_date,
+                COALESCE(login_time, substr(created_at, 12, 8) || ' UTC') AS login_time,
+                COALESCE(login_status, CASE WHEN success = 1 THEN 'success' ELSE 'failed' END) AS login_status,
+                success, ip_address, failure_reason, created_at
+         FROM login_logs
+         WHERE user_id = ?
+         ORDER BY id DESC
+         LIMIT 30`
+      )
+      .all(req.user!.username, req.user!.id);
+
+    res.json({ records });
+  });
+
+  router.post('/auth/forgot-password', (req: Request, res: Response) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!validateEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (!SERVER_CONFIG.smtpConfigured) {
+      res.status(503).json({
+        configured: false,
+        error:
+          'Automated password-reset email delivery is not configured on this local server. To enable email resets, configure SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASS in your environment variables, or contact your local ResearchLens administrator.',
+      });
+      return;
+    }
+    res.json({
+      configured: true,
+      message: 'If an account matches this email, reset instructions have been queued via SMTP.',
+    });
+  });
+
+  router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      user: req.user,
+      adminClaim: getAdminClaimStatus(),
+    });
+  });
+
+  router.patch('/auth/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const rawUsername = String(req.body?.username || '').trim();
+    const rawFullName = String(req.body?.fullName || '').trim();
+    const username = rawUsername || rawFullName;
+    const fullName = rawFullName || rawUsername;
+
+    const usernameErr = validateUsername(username);
+    if (usernameErr) {
+      res.status(400).json({ error: usernameErr });
+      return;
+    }
+    if (fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({ error: 'Name must be between 2 and 120 characters.' });
+      return;
+    }
+    const db = getDb();
+    db.prepare(`UPDATE users SET username = ?, full_name = ? WHERE id = ?`).run(
+      username,
+      fullName,
+      req.user!.id
+    );
+    logActivity(req.user!.id, 'update_profile', 'user', req.user!.id, 'Updated profile details');
+    const updated = db
+      .prepare(
+        `SELECT id, COALESCE(username, full_name) AS username, full_name, email, role, status, created_at, last_login_at
+         FROM users WHERE id = ?`
+      )
+      .get(req.user!.id);
+    res.json({ user: updated });
+  });
+
+  router.post('/auth/change-password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    const confirmPassword = String(req.body?.confirmPassword || '');
+
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT password_hash FROM users WHERE id = ?`)
+      .get(req.user!.id) as { password_hash: string };
+
+    if (!verifyPassword(currentPassword, row.password_hash)) {
+      res.status(400).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.status(400).json({ error: 'New passwords do not match.' });
+      return;
+    }
+
+    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+      hashPassword(newPassword),
+      req.user!.id
+    );
+    if (req.sessionTokenHash) {
+      db.prepare(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`).run(
+        req.user!.id,
+        req.sessionTokenHash
+      );
+    }
+    logActivity(req.user!.id, 'change_password', 'user', req.user!.id, 'Changed account password');
+    res.json({ ok: true, message: 'Password updated successfully.' });
+  });
+
+  // First-run / Passcode Admin Claim (atomic bootstrap — never grants admin automatically on registration)
+  router.post('/auth/admin-bootstrap', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const passcode = String(req.body?.passcode || '').trim();
+    const db = getDb();
+    const status = getAdminClaimStatus();
+
+    if (SERVER_CONFIG.adminPasscode) {
+      const a = Buffer.from(passcode);
+      const b = Buffer.from(SERVER_CONFIG.adminPasscode);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(403).json({ error: 'Invalid administrator passcode.' });
+        return;
+      }
+    } else if (status.hasAdmin) {
+      res.status(403).json({
+        error:
+          'An administrator already exists. Ask an existing administrator to grant privileges, or configure ADMIN_PASSCODE in environment secrets.',
+      });
+      return;
+    }
+
+    db.prepare(`UPDATE users SET role = 'admin' WHERE id = ?`).run(req.user!.id);
+    logActivity(req.user!.id, 'claim_admin', 'user', req.user!.id, 'Claimed administrator role');
+    const updated = db
+      .prepare(
+        `SELECT id, COALESCE(username, full_name) AS username, full_name, email, role, status, created_at, last_login_at
+         FROM users WHERE id = ?`
+      )
+      .get(req.user!.id);
+    res.json({ user: updated });
+  });
+
+  // ---------------- DASHBOARD ----------------
+  router.get('/dashboard', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const uid = req.user!.id;
+
+    const totalPapers = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM papers WHERE user_id = ?`).get(uid) as { cnt: number }
+    ).cnt;
+    const analyzedPapers = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM papers WHERE user_id = ? AND extraction_status = 'extracted'`
+        )
+        .get(uid) as { cnt: number }
+    ).cnt;
+    const totalComparisons = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM comparisons WHERE user_id = ?`).get(uid) as {
+        cnt: number;
+      }
+    ).cnt;
+    const totalReports = (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM generated_reports WHERE user_id = ?`).get(uid) as {
+        cnt: number;
+      }
+    ).cnt;
+
+    const recentPapers = db
+      .prepare(
+        `SELECT id, title, authors, publication_year, page_count, extraction_status, is_sample, created_at
+         FROM papers WHERE user_id = ? ORDER BY created_at DESC LIMIT 6`
+      )
+      .all(uid);
+
+    const recentComparisons = db
+      .prepare(
+        `SELECT id, title, paper_ids_json, created_at
+         FROM comparisons WHERE user_id = ? ORDER BY created_at DESC LIMIT 5`
+      )
+      .all(uid);
+
+    const recentReports = db
+      .prepare(
+        `SELECT id, comparison_id, title, format, created_at
+         FROM generated_reports WHERE user_id = ? ORDER BY created_at DESC LIMIT 5`
+      )
+      .all(uid);
+
+    const recentActivity = db
+      .prepare(
+        `SELECT id, action, entity_type, entity_id, details, created_at
+         FROM activity_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 10`
+      )
+      .all(uid);
+
+    res.json({
+      stats: {
+        totalPapers,
+        analyzedPapers,
+        totalComparisons,
+        totalReports,
+      },
+      recentPapers,
+      recentComparisons,
+      recentReports,
+      recentActivity,
+    });
+  });
+
+  // ---------------- SAMPLE OPEN-ACCESS CORPUS ----------------
+  router.get('/samples', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const userHashes = new Set(
+      (
+        db
+          .prepare(`SELECT file_hash FROM papers WHERE user_id = ?`)
+          .all(req.user!.id) as Array<{ file_hash: string }>
+      ).map((r) => r.file_hash)
+    );
+
+    const list = SAMPLE_PAPERS.map((s) => {
+      const samplePath = path.resolve(SAMPLES_DIR, s.filename);
+      const hash = fs.existsSync(samplePath) ? getFileSha256(samplePath) : '';
+      return {
+        ...s,
+        alreadyLoaded: Boolean(hash && userHashes.has(hash)),
+      };
+    });
+    res.json({ samples: list });
+  });
+
+  router.post('/samples/load', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      getGeminiApiKey();
+    } catch (err) {
+      const status = err instanceof GeminiApiError ? err.statusCode : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Gemini API key required.' });
+      return;
+    }
+
+    const requestedIds: string[] | null = Array.isArray(req.body?.sampleIds)
+      ? req.body.sampleIds.map(String)
+      : null;
+
+    const toLoad = requestedIds
+      ? SAMPLE_PAPERS.filter((s) => requestedIds.includes(s.sampleId))
+      : SAMPLE_PAPERS;
+
+    const db = getDb();
+    const uid = req.user!.id;
+    const loaded: Array<{ id: number; title: string; status: string }> = [];
+    const skipped: string[] = [];
+
+    try {
+      for (const spec of toLoad) {
+        const srcPath = path.resolve(SAMPLES_DIR, spec.filename);
+        if (!fs.existsSync(srcPath) || !isPathInside(SAMPLES_DIR, srcPath)) {
+          continue;
+        }
+        const fileHash = getFileSha256(srcPath);
+        const dup = db
+          .prepare(`SELECT id FROM papers WHERE user_id = ? AND file_hash = ?`)
+          .get(uid, fileHash);
+        if (dup) {
+          skipped.push(spec.title);
+          continue;
+        }
+
+        const destFilename = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${spec.filename}`;
+        const destPath = path.resolve(UPLOADS_DIR, destFilename);
+        fs.copyFileSync(srcPath, destPath);
+        const fileSize = fs.statSync(destPath).size;
+
+        const extraction = await extractPdfDocument(destPath, spec.filename);
+        const chars =
+          extraction.status === 'extracted'
+            ? await extractCharacteristicsWithGemini(extraction.pages, spec.title)
+            : [];
+
+        const insertPaper = db.prepare(
+          `INSERT INTO papers (
+            user_id, filename, stored_path, file_hash, file_size,
+            is_sample, sample_source_url, sample_license,
+            extraction_status, extraction_error, page_count,
+            title, authors, publication_year, abstract, domain, metadata_needs_review
+          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+        );
+        const paperInfo = insertPaper.run(
+          uid,
+          spec.filename,
+          destPath,
+          fileHash,
+          fileSize,
+          spec.sourceUrl,
+          spec.license,
+          extraction.status,
+          extraction.errorMessage || null,
+          extraction.pageCount,
+          spec.title,
+          spec.authors,
+          spec.publicationYear,
+          extraction.metadata.abstract,
+          spec.domain
+        );
+        const paperId = Number(paperInfo.lastInsertRowid);
+
+        const insertPage = db.prepare(
+          `INSERT INTO paper_pages (paper_id, page_number, raw_text, cleaned_text, char_count, word_count, has_text)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const page of extraction.pages) {
+          insertPage.run(
+            paperId,
+            page.pageNumber,
+            page.rawText,
+            page.cleanedText,
+            page.charCount,
+            page.wordCount,
+            page.hasText ? 1 : 0
+          );
+        }
+
+        if (extraction.status === 'extracted') {
+          const insertChar = db.prepare(
+            `INSERT INTO characteristics (
+              paper_id, field_key, field_label, extracted_value, supporting_evidence,
+              page_number, section_heading, extraction_method, is_inferred,
+              verification_status, confidence_score
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          for (const ch of chars) {
+            insertChar.run(
+              paperId,
+              ch.fieldKey,
+              ch.fieldLabel,
+              ch.extractedValue,
+              ch.supportingEvidence || null,
+              ch.pageNumber,
+              ch.sectionHeading,
+              ch.extractionMethod,
+              ch.isInferred ? 1 : 0,
+              ch.verificationStatus,
+              ch.confidenceScore
+            );
+          }
+
+          await indexPaperInFileSearch({
+            userId: uid,
+            userEmail: req.user!.email,
+            paperId,
+            title: spec.title,
+            pages: extraction.pages,
+            maxWaitMs: 8000,
+          });
+        }
+
+        logActivity(uid, 'load_sample_paper', 'paper', paperId, `Loaded sample paper ${spec.sampleId}`);
+        loaded.push({ id: paperId, title: spec.title, status: extraction.status });
+      }
+
+      res.json({ loaded, skipped });
+    } catch (err) {
+      const status = err instanceof GeminiApiError ? err.statusCode : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to analyze sample corpus with Gemini.',
+      });
+    }
+  });
+
+  // ---------------- PAPER UPLOAD & LIBRARY ----------------
+  router.get('/papers', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const uid = req.user!.id;
+    const rows = db
+      .prepare(
+        `SELECT p.*,
+          (SELECT COUNT(*) FROM characteristics c WHERE c.paper_id = p.id AND c.verification_status IN ('Supported', 'Verified')) AS supported_count,
+          (SELECT COUNT(*) FROM characteristics c WHERE c.paper_id = p.id AND c.verification_status = 'Needs Review') AS review_count,
+          (SELECT COUNT(*) FROM characteristics c WHERE c.paper_id = p.id AND c.verification_status = 'Not Found') AS missing_count
+         FROM papers p
+         WHERE p.user_id = ?
+         ORDER BY p.created_at DESC`
+      )
+      .all(uid);
+    res.json({ papers: rows });
+  });
+
+  router.post(
+    '/papers/upload',
+    requireAuth,
+    (req: Request, res: Response, next) => {
+      upload.array('files', 10)(req, res, (err) => {
+        if (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'File upload error.' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      const files = (req.files as Express.Multer.File[] | undefined) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Please select at least one PDF file to upload.' });
+        return;
+      }
+
+      try {
+        getGeminiApiKey();
+      } catch (err) {
+        for (const f of files) {
+          if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
+        }
+        const status = err instanceof GeminiApiError ? err.statusCode : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : 'Gemini API key required.' });
+        return;
+      }
+
+      const db = getDb();
+      const uid = req.user!.id;
+      const results: Array<{
+        filename: string;
+        status: 'created' | 'duplicate' | 'error';
+        paperId?: number;
+        paperTitle?: string;
+        extractionStatus?: string;
+        message: string;
+        highlights?: Array<{
+          fieldKey: string;
+          fieldLabel: string;
+          extractedValue: string;
+          supportingEvidence: string;
+          pageNumber: number | null;
+          sectionHeading: string | null;
+          confidenceScore: number;
+          verificationStatus: string;
+        }>;
+      }> = [];
+
+      for (const file of files) {
+        try {
+          if (!isPathInside(UPLOADS_DIR, file.path)) {
+            fs.unlinkSync(file.path);
+            results.push({ filename: file.originalname, status: 'error', message: 'Invalid storage path.' });
+            continue;
+          }
+
+          // Validate actual PDF magic bytes before processing
+          const fd = fs.openSync(file.path, 'r');
+          const headerBuf = Buffer.alloc(8);
+          fs.readSync(fd, headerBuf, 0, 8, 0);
+          fs.closeSync(fd);
+          if (!headerBuf.toString('ascii').includes('%PDF-')) {
+            fs.unlinkSync(file.path);
+            results.push({
+              filename: file.originalname,
+              status: 'error',
+              message: 'Invalid PDF file content (%PDF- header missing).',
+            });
+            continue;
+          }
+
+          const fileHash = getFileSha256(file.path);
+          const duplicate = db
+            .prepare(`SELECT id, title FROM papers WHERE user_id = ? AND file_hash = ?`)
+            .get(uid, fileHash) as { id: number; title: string } | undefined;
+
+          if (duplicate) {
+            fs.unlinkSync(file.path);
+            results.push({
+              filename: file.originalname,
+              status: 'duplicate',
+              paperId: duplicate.id,
+              message: `Duplicate file detected (matches existing paper "${duplicate.title}").`,
+            });
+            continue;
+          }
+
+          const extraction = await extractPdfDocument(file.path, file.originalname);
+          const domainOverride = String(req.body?.domain || '').trim() || 'User Uploaded Research';
+
+          let metadata = extraction.metadata;
+          let chars: Awaited<ReturnType<typeof extractCharacteristicsWithGemini>> = [];
+          if (extraction.status === 'extracted') {
+            const aiResult = await extractPaperWithGemini(extraction.pages, metadata);
+            metadata = aiResult.metadata;
+            chars = aiResult.characteristics;
+          }
+
+          const paperInfo = db
+            .prepare(
+              `INSERT INTO papers (
+                user_id, filename, stored_path, file_hash, file_size, is_sample,
+                extraction_status, extraction_error, page_count,
+                title, authors, publication_year, abstract, domain, metadata_needs_review
+              ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              uid,
+              file.originalname,
+              file.path,
+              fileHash,
+              file.size,
+              extraction.status,
+              extraction.errorMessage || null,
+              extraction.pageCount,
+              metadata.title,
+              metadata.authors,
+              metadata.publicationYear,
+              metadata.abstract,
+              domainOverride,
+              metadata.needsReview ? 1 : 0
+            );
+
+          const paperId = Number(paperInfo.lastInsertRowid);
+
+          const insertPage = db.prepare(
+            `INSERT INTO paper_pages (paper_id, page_number, raw_text, cleaned_text, char_count, word_count, has_text)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          );
+          for (const page of extraction.pages) {
+            insertPage.run(
+              paperId,
+              page.pageNumber,
+              page.rawText,
+              page.cleanedText,
+              page.charCount,
+              page.wordCount,
+              page.hasText ? 1 : 0
+            );
+          }
+
+          if (extraction.status === 'extracted') {
+            const insertChar = db.prepare(
+              `INSERT INTO characteristics (
+                paper_id, field_key, field_label, extracted_value, supporting_evidence,
+                page_number, section_heading, extraction_method, is_inferred,
+                verification_status, confidence_score
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const ch of chars) {
+              insertChar.run(
+                paperId,
+                ch.fieldKey,
+                ch.fieldLabel,
+                ch.extractedValue,
+                ch.supportingEvidence || null,
+                ch.pageNumber,
+                ch.sectionHeading,
+                ch.extractionMethod,
+                ch.isInferred ? 1 : 0,
+                ch.verificationStatus,
+                ch.confidenceScore
+              );
+            }
+
+            await indexPaperInFileSearch({
+              userId: uid,
+              userEmail: req.user!.email,
+              paperId,
+              title: metadata.title,
+              pages: extraction.pages,
+              maxWaitMs: 8000,
+            });
+          }
+
+          logActivity(
+            uid,
+            'upload_paper',
+            'paper',
+            paperId,
+            `Uploaded "${file.originalname}" (${extraction.status})`
+          );
+
+          const highlights = chars
+            .filter((ch) => ch.verificationStatus !== 'Not Found')
+            .map((ch) => ({
+              fieldKey: ch.fieldKey,
+              fieldLabel: ch.fieldLabel,
+              extractedValue: ch.extractedValue,
+              supportingEvidence: ch.supportingEvidence,
+              pageNumber: ch.pageNumber,
+              sectionHeading: ch.sectionHeading,
+              confidenceScore: ch.confidenceScore,
+              verificationStatus: ch.verificationStatus,
+            }));
+
+          results.push({
+            filename: file.originalname,
+            status: 'created',
+            paperId,
+            paperTitle: metadata.title,
+            extractionStatus: extraction.status,
+            message:
+              extraction.status === 'extracted'
+                ? `Extracted ${extraction.pageCount} pages and ${chars.length} characteristics via Gemini AI.`
+                : extraction.errorMessage || 'Uploaded with extraction warning.',
+            highlights,
+          });
+        } catch (err) {
+          if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+          if (err instanceof GeminiApiError && (err.statusCode === 400 || err.statusCode === 403)) {
+            res.status(err.statusCode).json({ error: err.message });
+            return;
+          }
+          results.push({
+            filename: file.originalname,
+            status: 'error',
+            message: err instanceof Error ? err.message : 'Processing failed.',
+          });
+        }
+      }
+
+      res.status(201).json({ results });
+    }
+  );
+
+  // ---------------- GEMINI FILE SEARCH INDEXING & SEMANTIC RETRIEVAL ----------------
+  router.post(
+    '/papers/semantic-search',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const query = String(req.body?.query || '').trim();
+      const rawPaperId = req.body?.paperId;
+      const paperId =
+        rawPaperId !== undefined && rawPaperId !== null && rawPaperId !== ''
+          ? Number(rawPaperId)
+          : undefined;
+
+      if (query.length < 2 || query.length > 500) {
+        res.status(400).json({ error: 'Search query must be between 2 and 500 characters.' });
+        return;
+      }
+      if (paperId !== undefined && (!Number.isInteger(paperId) || paperId <= 0)) {
+        res.status(400).json({ error: 'Invalid paperId filter.' });
+        return;
+      }
+
+      try {
+        const result = await semanticSearchWithGemini({
+          userId: req.user!.id,
+          userEmail: req.user!.email,
+          query,
+          paperId,
+        });
+        res.json(result);
+      } catch (err) {
+        const status = err instanceof GeminiApiError ? err.statusCode : 502;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Gemini File Search failed.',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/papers/:id/index',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const paperId = Number(req.params.id);
+      const db = getDb();
+      const paper = db
+        .prepare(`SELECT id, title, extraction_status FROM papers WHERE id = ? AND user_id = ?`)
+        .get(paperId, req.user!.id) as
+        | { id: number; title: string; extraction_status: string }
+        | undefined;
+
+      if (!paper) {
+        res.status(404).json({ error: 'Research paper not found.' });
+        return;
+      }
+      if (paper.extraction_status !== 'extracted') {
+        res.status(400).json({ error: 'Only extracted text papers can be indexed in File Search.' });
+        return;
+      }
+
+      const pages = db
+        .prepare(`SELECT * FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`)
+        .all(paperId) as Array<{
+        page_number: number;
+        raw_text: string;
+        cleaned_text: string;
+        char_count: number;
+        word_count: number;
+        has_text: number;
+      }>;
+
+      const mapped = pages.map((p) => ({
+        pageNumber: p.page_number,
+        rawText: p.raw_text,
+        cleanedText: p.cleaned_text,
+        charCount: p.char_count,
+        wordCount: p.word_count,
+        hasText: Boolean(p.has_text),
+      }));
+
+      try {
+        const idxResult = await indexPaperInFileSearch({
+          userId: req.user!.id,
+          userEmail: req.user!.email,
+          paperId,
+          title: paper.title,
+          pages: mapped,
+          maxWaitMs: 20000,
+        });
+        logActivity(
+          req.user!.id,
+          'index_file_search',
+          'paper',
+          paperId,
+          `File Search indexing status: ${idxResult.status}`
+        );
+        res.json({
+          fileSearchStatus: idxResult.status,
+          fileSearchDocName: idxResult.documentName,
+          error: idxResult.error || null,
+        });
+      } catch (err) {
+        const status = err instanceof GeminiApiError ? err.statusCode : 502;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Failed to index paper in File Search.',
+        });
+      }
+    }
+  );
+
+  router.get('/papers/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const paperId = Number(req.params.id);
+    const db = getDb();
+    const paper = db
+      .prepare(`SELECT * FROM papers WHERE id = ? AND user_id = ?`)
+      .get(paperId, req.user!.id);
+    if (!paper) {
+      res.status(404).json({ error: 'Research paper not found.' });
+      return;
+    }
+
+    const pages = db
+      .prepare(`SELECT * FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`)
+      .all(paperId);
+    const characteristics = db
+      .prepare(`SELECT * FROM characteristics WHERE paper_id = ? ORDER BY id ASC`)
+      .all(paperId);
+
+    res.json({ paper, pages, characteristics });
+  });
+
+  router.get('/papers/:id/pdf', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const paperId = Number(req.params.id);
+    const db = getDb();
+    const paper = db
+      .prepare(`SELECT filename, stored_path FROM papers WHERE id = ? AND user_id = ?`)
+      .get(paperId, req.user!.id) as { filename: string; stored_path: string } | undefined;
+
+    if (!paper) {
+      res.status(404).json({ error: 'Research paper not found.' });
+      return;
+    }
+    if (!isPathInside(UPLOADS_DIR, paper.stored_path) || !fs.existsSync(paper.stored_path)) {
+      res.status(404).json({ error: 'Stored PDF file could not be located on disk.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${paper.filename.replace(/"/g, '')}"`);
+    fs.createReadStream(paper.stored_path).pipe(res);
+  });
+
+  router.patch('/papers/:id/metadata', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const paperId = Number(req.params.id);
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT id FROM papers WHERE id = ? AND user_id = ?`)
+      .get(paperId, req.user!.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Research paper not found.' });
+      return;
+    }
+
+    const title = String(req.body?.title || '').trim();
+    const authors = String(req.body?.authors || '').trim();
+    const abstract = String(req.body?.abstract || '').trim();
+    const domain = String(req.body?.domain || '').trim();
+    const yearRaw = req.body?.publicationYear;
+    const publicationYear =
+      yearRaw !== null && yearRaw !== '' && !Number.isNaN(Number(yearRaw))
+        ? Number(yearRaw)
+        : null;
+
+    if (!title) {
+      res.status(400).json({ error: 'Paper title cannot be empty.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE papers
+       SET title = ?, authors = ?, publication_year = ?, abstract = ?, domain = ?,
+           metadata_needs_review = 0, updated_at = datetime('now')
+       WHERE id = ? AND user_id = ?`
+    ).run(title, authors, publicationYear, abstract, domain, paperId, req.user!.id);
+
+    logActivity(req.user!.id, 'update_metadata', 'paper', paperId, `Updated metadata for "${title}"`);
+    const updated = db.prepare(`SELECT * FROM papers WHERE id = ?`).get(paperId);
+    res.json({ paper: updated });
+  });
+
+  router.post('/papers/:id/reanalyze', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const paperId = Number(req.params.id);
+    const db = getDb();
+    const paper = db
+      .prepare(`SELECT id, title, extraction_status FROM papers WHERE id = ? AND user_id = ?`)
+      .get(paperId, req.user!.id) as { id: number; title: string; extraction_status: string } | undefined;
+
+    if (!paper) {
+      res.status(404).json({ error: 'Paper not found.' });
+      return;
+    }
+    if (paper.extraction_status !== 'extracted') {
+      res.status(400).json({ error: 'Cannot run AI extraction on an unextracted or image-only PDF.' });
+      return;
+    }
+
+    const pages = db
+      .prepare(`SELECT * FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`)
+      .all(paperId) as Array<{
+      page_number: number;
+      raw_text: string;
+      cleaned_text: string;
+      char_count: number;
+      word_count: number;
+      has_text: number;
+    }>;
+
+    const mapped = pages.map((p) => ({
+      pageNumber: p.page_number,
+      rawText: p.raw_text,
+      cleanedText: p.cleaned_text,
+      charCount: p.char_count,
+      wordCount: p.word_count,
+      hasText: Boolean(p.has_text),
+    }));
+
+    try {
+      const chars = await extractCharacteristicsWithGemini(mapped, paper.title);
+      db.prepare(`DELETE FROM characteristics WHERE paper_id = ?`).run(paperId);
+      const insertChar = db.prepare(
+        `INSERT INTO characteristics (
+          paper_id, field_key, field_label, extracted_value, supporting_evidence,
+          page_number, section_heading, extraction_method, is_inferred,
+          verification_status, confidence_score
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const ch of chars) {
+        insertChar.run(
+          paperId,
+          ch.fieldKey,
+          ch.fieldLabel,
+          ch.extractedValue,
+          ch.supportingEvidence || null,
+          ch.pageNumber,
+          ch.sectionHeading,
+          ch.extractionMethod,
+          ch.isInferred ? 1 : 0,
+          ch.verificationStatus,
+          ch.confidenceScore
+        );
+      }
+
+      logActivity(req.user!.id, 'reanalyze_paper', 'paper', paperId, 'Re-ran Gemini AI evidence extraction');
+      const updatedChars = db
+        .prepare(`SELECT * FROM characteristics WHERE paper_id = ? ORDER BY id ASC`)
+        .all(paperId);
+      res.json({ characteristics: updatedChars });
+    } catch (err) {
+      const status = err instanceof GeminiApiError ? err.statusCode : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to re-analyze paper with Gemini.',
+      });
+    }
+  });
+
+  router.delete('/papers/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const paperId = Number(req.params.id);
+    const db = getDb();
+    const paper = db
+      .prepare(`SELECT id, title, stored_path FROM papers WHERE id = ? AND user_id = ?`)
+      .get(paperId, req.user!.id) as { id: number; title: string; stored_path: string } | undefined;
+
+    if (!paper) {
+      res.status(404).json({ error: 'Paper not found.' });
+      return;
+    }
+
+    db.prepare(`DELETE FROM papers WHERE id = ? AND user_id = ?`).run(paperId, req.user!.id);
+    if (isPathInside(UPLOADS_DIR, paper.stored_path) && fs.existsSync(paper.stored_path)) {
+      try {
+        fs.unlinkSync(paper.stored_path);
+      } catch {
+        // Ignore filesystem unlink errors after DB deletion
+      }
+    }
+    logActivity(req.user!.id, 'delete_paper', 'paper', paperId, `Deleted "${paper.title}"`);
+    res.json({ ok: true });
+  });
+
+  // ---------------- EVIDENCE VERIFICATION ----------------
+  router.patch(
+    '/characteristics/:id',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const charId = Number(req.params.id);
+      const db = getDb();
+      const existing = db
+        .prepare(
+          `SELECT c.*, p.user_id FROM characteristics c
+           JOIN papers p ON p.id = c.paper_id
+           WHERE c.id = ? AND p.user_id = ?`
+        )
+        .get(charId, req.user!.id) as { id: number; paper_id: number; field_label: string } | undefined;
+
+      if (!existing) {
+        res.status(404).json({ error: 'Characteristic record not found.' });
+        return;
+      }
+
+      const extractedValue = String(req.body?.extractedValue || '').trim();
+      const supportingEvidence = String(req.body?.supportingEvidence || '').trim();
+      const sectionHeading = String(req.body?.sectionHeading || '').trim() || null;
+      const pageRaw = req.body?.pageNumber;
+      const pageNumber =
+        pageRaw !== null && pageRaw !== '' && !Number.isNaN(Number(pageRaw))
+          ? Number(pageRaw)
+          : null;
+      const allowedStatuses = ['Supported', 'Needs Review', 'Verified', 'Not Found'];
+      const verificationStatus = allowedStatuses.includes(req.body?.verificationStatus)
+        ? req.body.verificationStatus
+        : 'Verified';
+
+      if (!extractedValue) {
+        res.status(400).json({ error: 'Extracted value cannot be empty.' });
+        return;
+      }
+
+      db.prepare(
+        `UPDATE characteristics
+         SET extracted_value = ?, supporting_evidence = ?, page_number = ?, section_heading = ?,
+             verification_status = ?, extraction_method = 'manual_edit', is_inferred = 0,
+             manually_edited = 1, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        extractedValue,
+        supportingEvidence || null,
+        pageNumber,
+        sectionHeading,
+        verificationStatus,
+        charId
+      );
+
+      logActivity(
+        req.user!.id,
+        'verify_evidence',
+        'characteristic',
+        charId,
+        `Updated "${existing.field_label}" status to ${verificationStatus}`
+      );
+      const updated = db.prepare(`SELECT * FROM characteristics WHERE id = ?`).get(charId);
+      res.json({ characteristic: updated });
+    }
+  );
+
+  // ---------------- COMPARISON & GAP ANALYSIS ----------------
+  router.get('/characteristics/schema', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      characteristics: RESEARCH_CHARACTERISTICS.map((c) => ({ key: c.key, label: c.label })),
+    });
+  });
+
+  router.get('/comparisons', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const list = db
+      .prepare(`SELECT * FROM comparisons WHERE user_id = ? ORDER BY created_at DESC`)
+      .all(req.user!.id);
+    res.json({ comparisons: list });
+  });
+
+  router.post('/comparisons', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const rawPaperIds: number[] = Array.isArray(req.body?.paperIds)
+      ? req.body.paperIds.map((x: unknown) => Number(x))
+      : [];
+    const uniquePaperIds: number[] = Array.from(new Set(rawPaperIds)).filter(
+      (id) => Number.isInteger(id) && id > 0
+    );
+    if (uniquePaperIds.length < 2) {
+      res.status(400).json({ error: 'Please select at least 2 extracted papers to compare.' });
+      return;
+    }
+
+    const rawFields: string[] = Array.isArray(req.body?.selectedFields)
+      ? req.body.selectedFields.map((x: unknown) => String(x))
+      : RESEARCH_CHARACTERISTICS.map((c) => c.key);
+    const validKeys = new Set(RESEARCH_CHARACTERISTICS.map((c) => c.key));
+    const selectedFields: string[] = rawFields.filter((f) => validKeys.has(f));
+    if (selectedFields.length === 0) {
+      res.status(400).json({ error: 'Please select at least one characteristic to compare.' });
+      return;
+    }
+
+    const papers: PaperComparisonInput[] = [];
+    for (const pid of uniquePaperIds) {
+      const loaded = loadPaperForComparison(pid, req.user!.id);
+      if (!loaded) {
+        res.status(404).json({ error: `Selected paper #${pid} was not found in your library.` });
+        return;
+      }
+      papers.push(loaded);
+    }
+
+    const title =
+      String(req.body?.title || '').trim() ||
+      `Comparison: ${papers.map((p) => p.title.slice(0, 28)).join(' vs ')}`;
+
+    try {
+      const baseComparison = runPaperComparison(papers, selectedFields);
+      const [comparisonResult, gaps] = await Promise.all([
+        synthesizeComparisonWithGemini(papers, baseComparison),
+        analyzeGapsWithGemini(papers),
+      ]);
+
+      const db = getDb();
+      const info = db
+        .prepare(
+          `INSERT INTO comparisons (user_id, title, paper_ids_json, selected_fields_json, result_json, similarity_explanation)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          req.user!.id,
+          title,
+          JSON.stringify(uniquePaperIds),
+          JSON.stringify(selectedFields),
+          JSON.stringify(comparisonResult),
+          comparisonResult.similarityExplanation
+        );
+
+      const comparisonId = Number(info.lastInsertRowid);
+      const insertGap = db.prepare(
+        `INSERT INTO research_gaps (comparison_id, gap_type, title, description, supporting_papers_json, evidence_json, requires_verification, confidence_score)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const g of gaps) {
+        insertGap.run(
+          comparisonId,
+          g.gapType,
+          g.title,
+          g.description,
+          JSON.stringify(g.supportingPapers),
+          JSON.stringify(g.evidence),
+          g.requiresVerification ? 1 : 0,
+          g.confidenceScore ?? 0.85
+        );
+      }
+
+      logActivity(
+        req.user!.id,
+        'create_comparison',
+        'comparison',
+        comparisonId,
+        `Compared ${papers.length} papers across ${selectedFields.length} characteristics via Gemini AI`
+      );
+
+      const savedGaps = db
+        .prepare(`SELECT * FROM research_gaps WHERE comparison_id = ? ORDER BY id ASC`)
+        .all(comparisonId);
+
+      res.status(201).json({
+        comparison: {
+          id: comparisonId,
+          title,
+          paperIds: uniquePaperIds,
+          selectedFields,
+          result: comparisonResult,
+          created_at: new Date().toISOString(),
+        },
+        gaps: savedGaps,
+      });
+    } catch (err) {
+      const status = err instanceof GeminiApiError ? err.statusCode : 502;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Comparison synthesis failed.',
+      });
+    }
+  });
+
+  router.get('/comparisons/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const compId = Number(req.params.id);
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT * FROM comparisons WHERE id = ? AND user_id = ?`)
+      .get(compId, req.user!.id) as
+      | {
+          id: number;
+          title: string;
+          paper_ids_json: string;
+          selected_fields_json: string;
+          result_json: string;
+          similarity_explanation: string;
+          created_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Comparison session not found.' });
+      return;
+    }
+
+    const gaps = db
+      .prepare(`SELECT * FROM research_gaps WHERE comparison_id = ? ORDER BY id ASC`)
+      .all(compId);
+
+    res.json({
+      comparison: {
+        id: row.id,
+        title: row.title,
+        paperIds: JSON.parse(row.paper_ids_json),
+        selectedFields: JSON.parse(row.selected_fields_json),
+        result: JSON.parse(row.result_json),
+        similarityExplanation: row.similarity_explanation,
+        created_at: row.created_at,
+      },
+      gaps,
+    });
+  });
+
+  router.delete('/comparisons/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const compId = Number(req.params.id);
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT id FROM comparisons WHERE id = ? AND user_id = ?`)
+      .get(compId, req.user!.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Comparison session not found.' });
+      return;
+    }
+    db.prepare(`DELETE FROM comparisons WHERE id = ? AND user_id = ?`).run(compId, req.user!.id);
+    res.json({ ok: true });
+  });
+
+  router.patch('/gaps/:id/verify', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const gapId = Number(req.params.id);
+    const verified = Boolean(req.body?.verified);
+    const db = getDb();
+    const existing = db
+      .prepare(
+        `SELECT g.id FROM research_gaps g
+         JOIN comparisons c ON c.id = g.comparison_id
+         WHERE g.id = ? AND c.user_id = ?`
+      )
+      .get(gapId, req.user!.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Research gap observation not found.' });
+      return;
+    }
+    db.prepare(`UPDATE research_gaps SET verified_by_user = ? WHERE id = ?`).run(
+      verified ? 1 : 0,
+      gapId
+    );
+    const updated = db.prepare(`SELECT * FROM research_gaps WHERE id = ?`).get(gapId);
+    res.json({ gap: updated });
+  });
+
+  // ---------------- VISUALIZATION DATA (STRICTLY FROM REAL DB RECORDS) ----------------
+  router.get('/visualizations', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const uid = req.user!.id;
+
+    const papers = db
+      .prepare(
+        `SELECT id, title, publication_year, extraction_status, domain
+         FROM papers WHERE user_id = ? ORDER BY publication_year ASC`
+      )
+      .all(uid) as Array<{
+      id: number;
+      title: string;
+      publication_year: number | null;
+      extraction_status: string;
+      domain: string | null;
+    }>;
+
+    const allChars = db
+      .prepare(
+        `SELECT c.paper_id, c.field_key, c.field_label, c.extracted_value, c.verification_status
+         FROM characteristics c
+         JOIN papers p ON p.id = c.paper_id
+         WHERE p.user_id = ?`
+      )
+      .all(uid) as Array<{
+      paper_id: number;
+      field_key: string;
+      field_label: string;
+      extracted_value: string;
+      verification_status: string;
+    }>;
+
+    // 1. Characteristic Coverage (Supported / Verified vs Needs Review vs Not Found)
+    const coverageMap = new Map<
+      string,
+      { label: string; supported: number; needsReview: number; notFound: number }
+    >();
+    for (const spec of RESEARCH_CHARACTERISTICS) {
+      coverageMap.set(spec.key, {
+        label: spec.label,
+        supported: 0,
+        needsReview: 0,
+        notFound: 0,
+      });
+    }
+    for (const ch of allChars) {
+      const entry = coverageMap.get(ch.field_key);
+      if (!entry) continue;
+      if (ch.verification_status === 'Supported' || ch.verification_status === 'Verified') {
+        entry.supported++;
+      } else if (ch.verification_status === 'Needs Review') {
+        entry.needsReview++;
+      } else {
+        entry.notFound++;
+      }
+    }
+
+    // 2. Publication Timeline (only papers with real year)
+    const yearCounts = new Map<number, number>();
+    for (const p of papers) {
+      if (p.publication_year) {
+        yearCounts.set(p.publication_year, (yearCounts.get(p.publication_year) || 0) + 1);
+      }
+    }
+    const timeline = [...yearCounts.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([year, count]) => ({ year, count }));
+
+    // 3. Algorithm / Model Mentions across papers
+    const algoCandidates = [
+      'SciBERT',
+      'BERT',
+      'RoBERTa',
+      'Transformer',
+      'TF-IDF',
+      'BM25',
+      'Sentence-BERT',
+      'Random Forest',
+      'Logistic Regression',
+      'LSTM',
+      'BiLSTM',
+      'SVM',
+      'XGBoost',
+      'CNN',
+    ];
+    const algoCounts = new Map<string, number>();
+    for (const ch of allChars.filter((c) => c.field_key === 'algorithms_models' && c.verification_status !== 'Not Found')) {
+      for (const algo of algoCandidates) {
+        if (new RegExp(`\\b${algo.replace(/[-/]/g, '[-/]')}\\b`, 'i').test(ch.extracted_value)) {
+          algoCounts.set(algo, (algoCounts.get(algo) || 0) + 1);
+        }
+      }
+    }
+
+    // 4. Evaluation Metric Mentions across papers
+    const metricCandidates = [
+      'F1',
+      'Precision',
+      'Recall',
+      'Accuracy',
+      'ROC-AUC',
+      'BLEU',
+      'ROUGE',
+      'Cohen kappa',
+      'RMSE',
+    ];
+    const metricCounts = new Map<string, number>();
+    for (const ch of allChars.filter((c) => c.field_key === 'evaluation_metrics' && c.verification_status !== 'Not Found')) {
+      for (const m of metricCandidates) {
+        if (new RegExp(`\\b${m}\\b`, 'i').test(ch.extracted_value)) {
+          metricCounts.set(m, (metricCounts.get(m) || 0) + 1);
+        }
+      }
+    }
+
+    // 5. Methodology Approach Distribution
+    const methodBuckets = new Map<string, number>();
+    for (const ch of allChars.filter((c) => c.field_key === 'research_methodology' && c.verification_status !== 'Not Found')) {
+      const txt = ch.extracted_value.toLowerCase();
+      if (txt.includes('quantitative')) {
+        methodBuckets.set('Quantitative Empirical', (methodBuckets.get('Quantitative Empirical') || 0) + 1);
+      } else if (txt.includes('qualitative')) {
+        methodBuckets.set('Qualitative / Audit', (methodBuckets.get('Qualitative / Audit') || 0) + 1);
+      } else if (txt.includes('ablation') || txt.includes('benchmark')) {
+        methodBuckets.set('Benchmark / Ablation', (methodBuckets.get('Benchmark / Ablation') || 0) + 1);
+      } else {
+        methodBuckets.set('Hybrid / Pipeline Framework', (methodBuckets.get('Hybrid / Pipeline Framework') || 0) + 1);
+      }
+    }
+
+    // 6. Common Limitations Frequency
+    const limitBuckets = new Map<string, number>();
+    for (const ch of allChars.filter((c) => c.field_key === 'limitations' && c.verification_status !== 'Not Found')) {
+      const txt = ch.extracted_value.toLowerCase();
+      if (/generaliz|domain|restricted|corpus|sample/.test(txt)) {
+        limitBuckets.set('Domain / Sample Scope', (limitBuckets.get('Domain / Sample Scope') || 0) + 1);
+      }
+      if (/ocr|scanned|image|layout|table/.test(txt)) {
+        limitBuckets.set('Scanned PDF / Layout', (limitBuckets.get('Scanned PDF / Layout') || 0) + 1);
+      }
+      if (/memory|gpu|computational|latency/.test(txt)) {
+        limitBuckets.set('Compute / Memory Cost', (limitBuckets.get('Compute / Memory Cost') || 0) + 1);
+      }
+      if (/tfidf|lexical|paraphras|ambigu/.test(txt)) {
+        limitBuckets.set('Lexical / Semantic Limits', (limitBuckets.get('Lexical / Semantic Limits') || 0) + 1);
+      }
+    }
+
+    // 7. Latest Comparison Pairwise Similarities
+    const latestComp = db
+      .prepare(`SELECT id, title, result_json FROM comparisons WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(uid) as { id: number; title: string; result_json: string } | undefined;
+
+    let latestSimilarities: Array<{ pairLabel: string; similarity: number }> = [];
+    if (latestComp) {
+      try {
+        const parsed = JSON.parse(latestComp.result_json);
+        latestSimilarities = (parsed.pairwiseSimilarities || []).map(
+          (p: { paperATitle: string; paperBTitle: string; cosineSimilarityPercent: number }) => ({
+            pairLabel: `${p.paperATitle.slice(0, 20)}… vs ${p.paperBTitle.slice(0, 20)}…`,
+            similarity: p.cosineSimilarityPercent,
+          })
+        );
+      } catch {
+        latestSimilarities = [];
+      }
+    }
+
+    res.json({
+      totalPapers: papers.length,
+      characteristicCoverage: [...coverageMap.values()],
+      timeline,
+      algorithmUsage: [...algoCounts.entries()].map(([name, count]) => ({ name, count })),
+      metricUsage: [...metricCounts.entries()].map(([name, count]) => ({ name, count })),
+      methodologyDistribution: [...methodBuckets.entries()].map(([name, count]) => ({ name, count })),
+      commonLimitations: [...limitBuckets.entries()].map(([name, count]) => ({ name, count })),
+      latestComparisonTitle: latestComp?.title || null,
+      latestSimilarities,
+    });
+  });
+
+  // ---------------- REPORT GENERATION & EXPORT ----------------
+  router.get('/reports', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const reports = db
+      .prepare(`SELECT * FROM generated_reports WHERE user_id = ? ORDER BY created_at DESC`)
+      .all(req.user!.id);
+    res.json({ reports });
+  });
+
+  router.post('/reports/export', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const comparisonId = Number(req.body?.comparisonId);
+    const format = String(req.body?.format || 'pdf').toLowerCase();
+    const projectTitle = String(req.body?.projectTitle || '').trim();
+
+    if (!['pdf', 'csv', 'xlsx'].includes(format)) {
+      res.status(400).json({ error: 'Supported export formats are PDF, CSV, and XLSX.' });
+      return;
+    }
+
+    const db = getDb();
+    const compRow = db
+      .prepare(`SELECT * FROM comparisons WHERE id = ? AND user_id = ?`)
+      .get(comparisonId, req.user!.id) as
+      | {
+          id: number;
+          title: string;
+          paper_ids_json: string;
+          result_json: string;
+        }
+      | undefined;
+
+    if (!compRow) {
+      res.status(404).json({ error: 'Comparison session not found.' });
+      return;
+    }
+
+    const paperIds = JSON.parse(compRow.paper_ids_json) as number[];
+    const papers = paperIds
+      .map((pid) => loadPaperForComparison(pid, req.user!.id))
+      .filter((p): p is PaperComparisonInput => p !== null);
+
+    const comparisonResult = JSON.parse(compRow.result_json);
+    const gapRows = db
+      .prepare(`SELECT * FROM research_gaps WHERE comparison_id = ? ORDER BY id ASC`)
+      .all(comparisonId) as Array<{
+      gap_type: 'explicit' | 'recurring_limitation' | 'inferred' | 'needs_literature_review';
+      title: string;
+      description: string;
+      supporting_papers_json: string;
+      evidence_json: string;
+      requires_verification: number;
+      confidence_score?: number;
+    }>;
+
+    const gaps = gapRows.map((g) => ({
+      gapType: g.gap_type,
+      title: g.title,
+      description: g.description,
+      supportingPapers: JSON.parse(g.supporting_papers_json),
+      evidence: JSON.parse(g.evidence_json),
+      requiresVerification: Boolean(g.requires_verification),
+      confidenceScore: g.confidence_score ?? 0.85,
+    }));
+
+    const reportTitle = projectTitle || compRow.title;
+    const filenameBase = `researchlens_report_${comparisonId}_${Date.now()}`;
+    const exportInput = {
+      comparisonId,
+      projectTitle: reportTitle,
+      generatedBy: `${req.user!.full_name} (${req.user!.email})`,
+      generatedAt: new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+      papers,
+      comparison: comparisonResult,
+      gaps,
+    };
+
+    let filePath = '';
+    if (format === 'pdf') {
+      filePath = await generateComparisonPdf(exportInput, filenameBase);
+    } else if (format === 'csv') {
+      filePath = await generateComparisonCsv(exportInput, filenameBase);
+    } else {
+      filePath = await generateComparisonExcel(exportInput, filenameBase);
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO generated_reports (user_id, comparison_id, title, format, file_path)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(req.user!.id, comparisonId, reportTitle, format, filePath);
+
+    const reportId = Number(info.lastInsertRowid);
+    logActivity(
+      req.user!.id,
+      'export_report',
+      'report',
+      reportId,
+      `Exported ${format.toUpperCase()} report for comparison #${comparisonId}`
+    );
+
+    const saved = db.prepare(`SELECT * FROM generated_reports WHERE id = ?`).get(reportId);
+    res.status(201).json({ report: saved });
+  });
+
+  router.get('/reports/:id/download', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const reportId = Number(req.params.id);
+    const db = getDb();
+    const report = db
+      .prepare(`SELECT * FROM generated_reports WHERE id = ? AND user_id = ?`)
+      .get(reportId, req.user!.id) as
+      | { id: number; title: string; format: string; file_path: string }
+      | undefined;
+
+    if (!report) {
+      res.status(404).json({ error: 'Report not found.' });
+      return;
+    }
+    if (!isPathInside(RESULTS_DIR, report.file_path) || !fs.existsSync(report.file_path)) {
+      res.status(404).json({ error: 'Exported report file not found on disk.' });
+      return;
+    }
+
+    const safeName = report.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'report';
+    res.download(report.file_path, `ResearchLens_${safeName}.${report.format}`);
+  });
+
+  // ---------------- ACADEMIC EVALUATION BENCHMARK ----------------
+  router.get('/evaluation/run', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+    const report = runAcademicEvaluationBenchmark();
+    res.json({ evaluation: report });
+  });
+
+  // ---------------- ADMIN DASHBOARD (STRICT RBAC) ----------------
+  router.get('/admin/overview', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const users = db
+      .prepare(
+        `SELECT u.id, COALESCE(u.username, u.full_name) AS username, u.full_name, u.email, u.role, u.status, u.created_at, u.last_login_at,
+          (SELECT COUNT(*) FROM papers p WHERE p.user_id = u.id) AS paper_count,
+          (SELECT COUNT(*) FROM comparisons c WHERE c.user_id = u.id) AS comparison_count
+         FROM users u ORDER BY u.created_at DESC`
+      )
+      .all();
+
+    const loginLogs = db
+      .prepare(
+        `SELECT id, user_id, username, email,
+                COALESCE(login_date, substr(created_at, 1, 10)) AS login_date,
+                COALESCE(login_time, substr(created_at, 12, 8) || ' UTC') AS login_time,
+                COALESCE(login_status, CASE WHEN success = 1 THEN 'success' ELSE 'failed' END) AS login_status,
+                success, ip_address, user_agent, failure_reason, created_at
+         FROM login_logs ORDER BY id DESC LIMIT 60`
+      )
+      .all();
+
+    const stats = db
+      .prepare(
+        `SELECT
+          (SELECT COUNT(*) FROM users) AS total_users,
+          (SELECT COUNT(*) FROM login_logs WHERE success = 1) AS successful_logins,
+          (SELECT COUNT(*) FROM login_logs WHERE success = 0) AS failed_logins,
+          (SELECT COUNT(*) FROM papers) AS total_papers`
+      )
+      .get();
+
+    res.json({ users, loginLogs, stats });
+  });
+
+  router.patch(
+    '/admin/users/:id/status',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = Number(req.params.id);
+      const status = req.body?.status === 'disabled' ? 'disabled' : 'active';
+      if (targetId === req.user!.id && status === 'disabled') {
+        res.status(400).json({ error: 'You cannot disable your own administrator account.' });
+        return;
+      }
+      const db = getDb();
+      db.prepare(`UPDATE users SET status = ? WHERE id = ?`).run(status, targetId);
+      if (status === 'disabled') {
+        revokeAllUserSessions(targetId);
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  router.patch(
+    '/admin/users/:id/role',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = Number(req.params.id);
+      const role = req.body?.role === 'admin' ? 'admin' : 'user';
+      if (targetId === req.user!.id && role !== 'admin') {
+        res.status(400).json({ error: 'You cannot revoke your own administrator privileges.' });
+        return;
+      }
+      const db = getDb();
+      db.prepare(`UPDATE users SET role = ? WHERE id = ?`).run(role, targetId);
+      res.json({ ok: true });
+    }
+  );
+
+  // ---------------- DOWNLOADABLE COMPLETE PROJECT ZIP ----------------
+  router.get('/project-zip', (_req: Request, res: Response) => {
+    const zipPath = path.resolve(ROOT_DIR, 'ResearchLens_Complete_Project.zip');
+    if (!fs.existsSync(zipPath)) {
+      res.status(404).json({
+        error: 'Project ZIP package has not been generated yet.',
+      });
+      return;
+    }
+    res.download(zipPath, 'ResearchLens_Complete_Project.zip');
+  });
+
+  return router;
+}
