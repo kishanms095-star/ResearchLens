@@ -914,6 +914,8 @@ export function PaperDetailView({
               paperId={paper.id}
               initialPage={pdfTargetPage}
               highlightSnippet={pdfHighlight}
+              expectedFilename={paper.filename}
+              onSwitchToText={() => setSubTab('pages')}
             />
           )}
 

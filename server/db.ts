@@ -1,5 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import Database from 'better-sqlite3';
-import { DB_PATH, ensureDirectories } from './config.ts';
+import {
+  DB_PATH,
+  SAMPLES_DIR,
+  UPLOADS_DIR,
+  ensureDirectories,
+  resolveStoredFilePath,
+} from './config.ts';
 
 let dbInstance: Database.Database | null = null;
 
@@ -8,10 +16,21 @@ export function getDb(): Database.Database {
   ensureDirectories();
   const db = new Database(DB_PATH);
   db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = FULL');
   db.pragma('foreign_keys = ON');
   initSchema(db);
+  backfillMissingPaperFiles(db);
   dbInstance = db;
   return db;
+}
+
+export function checkpointDb(): void {
+  if (!dbInstance) return;
+  try {
+    dbInstance.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {
+    // Non-fatal if another connection holds a read lock
+  }
 }
 
 export function initSchema(db: Database.Database): void {
@@ -172,6 +191,15 @@ export function initSchema(db: Database.Database): void {
       FOREIGN KEY (comparison_id) REFERENCES comparisons(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS paper_files (
+      paper_id INTEGER PRIMARY KEY,
+      mime_type TEXT NOT NULL DEFAULT 'application/pdf',
+      content_blob BLOB NOT NULL,
+      file_size INTEGER NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_papers_user ON papers(user_id);
     CREATE INDEX IF NOT EXISTS idx_paper_pages_paper ON paper_pages(paper_id, page_number);
     CREATE INDEX IF NOT EXISTS idx_characteristics_paper ON characteristics(paper_id);
@@ -241,6 +269,69 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_login_logs_user ON login_logs(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_login_logs_email ON login_logs(email, created_at);
   `);
+}
+
+export function savePaperFileBlob(paperId: number, pdfBuffer: Buffer): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO paper_files (paper_id, mime_type, content_blob, file_size, updated_at)
+     VALUES (?, 'application/pdf', ?, ?, datetime('now'))
+     ON CONFLICT(paper_id) DO UPDATE SET
+       mime_type = excluded.mime_type,
+       content_blob = excluded.content_blob,
+       file_size = excluded.file_size,
+       updated_at = datetime('now')`
+  ).run(paperId, pdfBuffer, pdfBuffer.byteLength);
+}
+
+export function getPaperFileBlob(paperId: number): Buffer | null {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT content_blob FROM paper_files WHERE paper_id = ?`)
+    .get(paperId) as { content_blob: Buffer } | undefined;
+  return row?.content_blob ? Buffer.from(row.content_blob) : null;
+}
+
+function backfillMissingPaperFiles(db: Database.Database): void {
+  try {
+    const missing = db
+      .prepare(
+        `SELECT p.id, p.filename, p.stored_path, p.is_sample
+         FROM papers p
+         LEFT JOIN paper_files pf ON pf.paper_id = p.id
+         WHERE pf.paper_id IS NULL`
+      )
+      .all() as Array<{
+      id: number;
+      filename: string;
+      stored_path: string;
+      is_sample: number;
+    }>;
+
+    if (missing.length === 0) return;
+
+    const upsert = db.prepare(
+      `INSERT OR REPLACE INTO paper_files (paper_id, mime_type, content_blob, file_size, updated_at)
+       VALUES (?, 'application/pdf', ?, ?, datetime('now'))`
+    );
+
+    for (const row of missing) {
+      let resolved = resolveStoredFilePath(UPLOADS_DIR, row.stored_path);
+      if (!resolved && row.is_sample === 1) {
+        const sampleCandidate = resolveStoredFilePath(SAMPLES_DIR, path.basename(row.filename));
+        if (sampleCandidate) {
+          resolved = sampleCandidate;
+        }
+      }
+      if (!resolved) continue;
+      const buf = fs.readFileSync(resolved);
+      if (buf.byteLength > 0) {
+        upsert.run(row.id, buf, buf.byteLength);
+      }
+    }
+  } catch {
+    // Non-fatal during startup backfill
+  }
 }
 
 export function logActivity(

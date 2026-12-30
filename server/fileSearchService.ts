@@ -53,6 +53,16 @@ export async function getOrCreateUserFileSearchStore(
   return store.name;
 }
 
+const inFlightIndexing = new Map<
+  number,
+  Promise<{
+    storeName: string;
+    documentName: string | null;
+    status: 'indexed' | 'indexing' | 'failed';
+    error?: string;
+  }>
+>();
+
 export async function indexPaperInFileSearch(params: {
   userId: number;
   userEmail: string;
@@ -66,66 +76,103 @@ export async function indexPaperInFileSearch(params: {
   status: 'indexed' | 'indexing' | 'failed';
   error?: string;
 }> {
-  const db = getDb();
-  const ai = createGeminiClient();
-  const maxWaitMs = params.maxWaitMs ?? 15000;
+  const existing = inFlightIndexing.get(params.paperId);
+  if (existing) {
+    return existing;
+  }
 
-  try {
-    const storeName = await getOrCreateUserFileSearchStore(params.userId, params.userEmail, ai);
-    const transcript = buildPageTaggedTranscript(params.title, params.paperId, params.pages);
-    if (!transcript.trim()) {
+  const job = (async () => {
+    const db = getDb();
+    const ai = createGeminiClient();
+    const maxWaitMs = params.maxWaitMs ?? 15000;
+
+    try {
+      const storeName = await getOrCreateUserFileSearchStore(params.userId, params.userEmail, ai);
+      const transcript = buildPageTaggedTranscript(params.title, params.paperId, params.pages);
+      if (!transcript.trim()) {
+        db.prepare(
+          `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`
+        ).run('No extractable text available for File Search indexing.', params.paperId, params.userId);
+        return { storeName, documentName: null, status: 'failed' as const, error: 'No extractable text.' };
+      }
+
+      const transcriptPath = path.resolve(PROCESSED_DIR, `paper_${params.userId}_${params.paperId}.txt`);
+      if (!isPathInside(PROCESSED_DIR, transcriptPath)) {
+        throw new Error('Invalid transcript output path.');
+      }
+      fs.writeFileSync(transcriptPath, transcript, 'utf8');
+
+      db.prepare(
+        `UPDATE papers SET file_search_status = 'indexing', file_search_error = NULL WHERE id = ? AND user_id = ?`
+      ).run(params.paperId, params.userId);
+
+      let operation = await ai.fileSearchStores.uploadToFileSearchStore({
+        file: transcriptPath,
+        fileSearchStoreName: storeName,
+        config: {
+          displayName: `${params.title.slice(0, 90)} (Paper #${params.paperId})`,
+          mimeType: 'text/plain',
+          customMetadata: [
+            { key: 'paper_id', numericValue: params.paperId },
+            { key: 'user_id', numericValue: params.userId },
+          ],
+        },
+      });
+
+      const startTime = Date.now();
+      while (!operation.done && Date.now() - startTime < maxWaitMs) {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        operation = await ai.operations.get({ operation });
+      }
+
+      const documentName = operation.response?.documentName || operation.name || null;
+      const finalStatus: 'indexed' | 'indexing' = operation.done ? 'indexed' : 'indexing';
+
+      db.prepare(
+        `UPDATE papers
+         SET file_search_doc_name = ?, file_search_status = ?, file_search_error = NULL, updated_at = datetime('now')
+         WHERE id = ? AND user_id = ?`
+      ).run(documentName, finalStatus, params.paperId, params.userId);
+
+      return { storeName, documentName, status: finalStatus };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'File Search indexing error.';
       db.prepare(
         `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`
-      ).run('No extractable text available for File Search indexing.', params.paperId, params.userId);
-      return { storeName, documentName: null, status: 'failed', error: 'No extractable text.' };
+      ).run(msg, params.paperId, params.userId);
+      return { storeName: '', documentName: null, status: 'failed' as const, error: msg };
     }
+  })();
 
-    const transcriptPath = path.resolve(PROCESSED_DIR, `paper_${params.userId}_${params.paperId}.txt`);
-    if (!isPathInside(PROCESSED_DIR, transcriptPath)) {
-      throw new Error('Invalid transcript output path.');
-    }
-    fs.writeFileSync(transcriptPath, transcript, 'utf8');
+  inFlightIndexing.set(params.paperId, job);
+  try {
+    return await job;
+  } finally {
+    inFlightIndexing.delete(params.paperId);
+  }
+}
 
+export function queuePaperIndexingInBackground(params: {
+  userId: number;
+  userEmail: string;
+  paperId: number;
+  title: string;
+  pages: ExtractedPage[];
+}): void {
+  const db = getDb();
+  try {
     db.prepare(
       `UPDATE papers SET file_search_status = 'indexing', file_search_error = NULL WHERE id = ? AND user_id = ?`
     ).run(params.paperId, params.userId);
-
-    let operation = await ai.fileSearchStores.uploadToFileSearchStore({
-      file: transcriptPath,
-      fileSearchStoreName: storeName,
-      config: {
-        displayName: `${params.title.slice(0, 90)} (Paper #${params.paperId})`,
-        mimeType: 'text/plain',
-        customMetadata: [
-          { key: 'paper_id', numericValue: params.paperId },
-          { key: 'user_id', numericValue: params.userId },
-        ],
-      },
-    });
-
-    const startTime = Date.now();
-    while (!operation.done && Date.now() - startTime < maxWaitMs) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      operation = await ai.operations.get({ operation });
-    }
-
-    const documentName = operation.response?.documentName || operation.name || null;
-    const finalStatus: 'indexed' | 'indexing' = operation.done ? 'indexed' : 'indexing';
-
-    db.prepare(
-      `UPDATE papers
-       SET file_search_doc_name = ?, file_search_status = ?, file_search_error = NULL, updated_at = datetime('now')
-       WHERE id = ? AND user_id = ?`
-    ).run(documentName, finalStatus, params.paperId, params.userId);
-
-    return { storeName, documentName, status: finalStatus };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'File Search indexing error.';
-    db.prepare(
-      `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`
-    ).run(msg, params.paperId, params.userId);
-    return { storeName: '', documentName: null, status: 'failed', error: msg };
+  } catch {
+    // Non-fatal if DB write fails; semantic search will re-index on demand
   }
+
+  setImmediate(() => {
+    void indexPaperInFileSearch({ ...params, maxWaitMs: 20000 }).catch(() => {
+      // Status/error is persisted inside indexPaperInFileSearch
+    });
+  });
 }
 
 function parsePageNumberFromChunk(text: string): number | null {

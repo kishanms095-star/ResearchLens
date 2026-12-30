@@ -242,10 +242,11 @@ function inferMetadataFromText(
 
 export async function extractPdfDocument(
   filePath: string,
-  originalFilename: string
+  originalFilename: string,
+  preReadBuffer?: Buffer
 ): Promise<PdfExtractionResult> {
   try {
-    const buffer = fs.readFileSync(filePath);
+    const buffer = preReadBuffer ?? fs.readFileSync(filePath);
     if (buffer.length < 10 || !buffer.subarray(0, 5).toString('ascii').includes('%PDF-')) {
       return {
         status: 'failed',

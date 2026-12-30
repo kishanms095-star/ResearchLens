@@ -1,20 +1,90 @@
-let authToken: string | null = null;
+const TOKEN_STORAGE_KEY = 'researchlens_session_token';
+
+function readStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let authToken: string | null = typeof window !== 'undefined' ? readStoredToken() : null;
+let onUnauthorizedCallback: (() => void) | null = null;
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  filename?: string;
+
+  constructor(message: string, status: number, code?: string, filename?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.filename = filename;
+  }
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedCallback = handler;
+}
 
 export function setApiToken(token: string | null): void {
   authToken = token;
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
 }
 
 export function getApiToken(): string | null {
+  if (authToken) return authToken;
+  if (typeof window !== 'undefined') {
+    authToken = readStoredToken();
+  }
   return authToken;
+}
+
+async function parseErrorResponse(res: Response, fallback: string): Promise<ApiError> {
+  let errMessage = `${fallback} (${res.status})`;
+  let code: string | undefined;
+  let filename: string | undefined;
+  try {
+    const data = await res.json();
+    if (data?.error) errMessage = String(data.error);
+    if (data?.code) code = String(data.code);
+    if (data?.filename) filename = String(data.filename);
+  } catch {
+    // Ignore JSON parse failures on non-JSON error responses
+  }
+  return new ApiError(errMessage, res.status, code, filename);
+}
+
+function maybeNotifyUnauthorized(url: string, status: number, hadToken: boolean): void {
+  if (
+    status === 401 &&
+    hadToken &&
+    !url.includes('/api/auth/login') &&
+    !url.includes('/api/auth/register') &&
+    onUnauthorizedCallback
+  ) {
+    onUnauthorizedCallback();
+  }
 }
 
 export async function apiFetch<T>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const token = getApiToken();
   const headers = new Headers(options.headers || {});
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -26,34 +96,25 @@ export async function apiFetch<T>(
   });
 
   if (!res.ok) {
-    let errMessage = `Request failed (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.error) errMessage = data.error;
-    } catch {
-      // Ignore JSON parse failures on error response
-    }
-    throw new Error(errMessage);
+    const apiErr = await parseErrorResponse(res, 'Request failed');
+    maybeNotifyUnauthorized(url, res.status, Boolean(token));
+    throw apiErr;
   }
 
   return res.json() as Promise<T>;
 }
 
 export async function downloadAuthenticatedBlob(url: string, fallbackFilename: string): Promise<void> {
+  const token = getApiToken();
   const headers = new Headers();
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
   const res = await fetch(url, { headers });
   if (!res.ok) {
-    let msg = `Download failed (${res.status})`;
-    try {
-      const err = await res.json();
-      if (err?.error) msg = err.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(msg);
+    const apiErr = await parseErrorResponse(res, 'Download failed');
+    maybeNotifyUnauthorized(url, res.status, Boolean(token));
+    throw apiErr;
   }
   const blob = await res.blob();
   const disposition = res.headers.get('Content-Disposition') || '';
@@ -71,13 +132,16 @@ export async function downloadAuthenticatedBlob(url: string, fallbackFilename: s
 }
 
 export async function fetchAuthenticatedBuffer(url: string): Promise<ArrayBuffer> {
+  const token = getApiToken();
   const headers = new Headers();
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
   const res = await fetch(url, { headers });
   if (!res.ok) {
-    throw new Error(`Failed to load document (${res.status})`);
+    const apiErr = await parseErrorResponse(res, 'Failed to load document');
+    maybeNotifyUnauthorized(url, res.status, Boolean(token));
+    throw apiErr;
   }
   return res.arrayBuffer();
 }

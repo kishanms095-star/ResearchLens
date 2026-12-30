@@ -5,7 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { SERVER_CONFIG, ensureDirectories } from './server/config.ts';
-import { getDb } from './server/db.ts';
+import { checkpointDb, getDb } from './server/db.ts';
 import { createApiRouter } from './server/routes.ts';
 import { ensureSampleDatasetFiles } from './server/sampleDataset.ts';
 
@@ -51,13 +51,20 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(SERVER_CONFIG.port, '0.0.0.0', () => {
+  const server = app.listen(SERVER_CONFIG.port, '0.0.0.0', () => {
     const lanUrls = getLocalNetworkUrls(SERVER_CONFIG.port);
     console.log(`ResearchLens running locally at: http://localhost:${SERVER_CONFIG.port}`);
     if (lanUrls.length > 0) {
       console.log(`Mobile / LAN network access: ${lanUrls.join(', ')}`);
     }
   });
+
+  const handleShutdown = () => {
+    checkpointDb();
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', handleShutdown);
 }
 
 startServer().catch((err) => {

@@ -37,6 +37,7 @@ export interface PaperRecord {
   user_id: number;
   filename: string;
   file_size: number;
+  has_pdf?: boolean;
   is_sample: number;
   sample_source_url: string | null;
   sample_license: string | null;

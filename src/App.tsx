@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiFetch, setApiToken } from './api';
+import { apiFetch, getApiToken, setApiToken, setUnauthorizedHandler } from './api';
 import { AuthPages } from './components/AuthPages';
 import { ComparisonView } from './components/ComparisonView';
 import { DashboardView } from './components/DashboardView';
@@ -37,6 +37,7 @@ export default function App() {
   const [view, setView] = useState<AppView>('landing');
   const [user, setUser] = useState<User | null>(null);
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(() => Boolean(getApiToken()));
   const [activePaperId, setActivePaperId] = useState<number | null>(null);
   const [pdfTargetPage, setPdfTargetPage] = useState<number | undefined>(undefined);
   const [preselectedCompareIds, setPreselectedCompareIds] = useState<number[]>([]);
@@ -54,6 +55,48 @@ export default function App() {
   useEffect(() => {
     refreshAuthConfig();
   }, [refreshAuthConfig]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setApiToken(null);
+      setUser(null);
+      setActivePaperId(null);
+      setActiveComparisonId(null);
+      setView('login');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    const token = getApiToken();
+    if (!token) {
+      setRestoringSession(false);
+      return;
+    }
+
+    let cancelled = false;
+    apiFetch<{ user: User; adminClaim: AuthConfig['adminClaim'] }>('/api/auth/me')
+      .then((res) => {
+        if (cancelled) return;
+        setUser(res.user);
+        setAuthConfig((prev) =>
+          prev ? { ...prev, adminClaim: res.adminClaim } : prev
+        );
+        setView((current) => (current === 'landing' || current === 'login' ? 'dashboard' : current));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setApiToken(null);
+        setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) setRestoringSession(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleAuthenticated = (authedUser: User, token: string) => {
     setApiToken(token);
@@ -80,6 +123,17 @@ export default function App() {
     setPdfTargetPage(pageNumber);
     setView('paper-detail');
   };
+
+  if (restoringSession) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <p className="font-display text-lg font-bold text-slate-900">ResearchLens</p>
+          <p className="text-sm text-slate-600">Restoring your research workspace...</p>
+        </div>
+      </div>
+    );
+  }
 
   // Protected route guard: never render workspace without authenticated user
   const isWorkspaceView =

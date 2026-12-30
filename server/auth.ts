@@ -90,8 +90,9 @@ export function createSession(userId: number): { token: string; expiresAt: strin
   const db = getDb();
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(token);
+  const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + SESSION_TTL_HOURS * 3600 * 1000).toISOString();
-  db.prepare(`DELETE FROM sessions WHERE expires_at <= datetime('now')`).run();
+  db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(nowIso);
   db.prepare(`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`).run(
     tokenHash,
     userId,
@@ -149,7 +150,8 @@ export function requireAuth(
     res.status(401).json({ error: 'Session not found or expired. Please sign in again.' });
     return;
   }
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
+  const expiresAtMs = new Date(row.expires_at).getTime();
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
     db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
     res.status(401).json({ error: 'Session has expired. Please sign in again.' });
     return;
@@ -157,6 +159,16 @@ export function requireAuth(
   if (row.status !== 'active') {
     res.status(403).json({ error: 'Account is disabled. Contact an administrator.' });
     return;
+  }
+
+  // Sliding session renewal so active users aren't abruptly logged out
+  const ttlMs = SESSION_TTL_HOURS * 3600 * 1000;
+  if (expiresAtMs - Date.now() < ttlMs / 2) {
+    const nextExpiry = new Date(Date.now() + ttlMs).toISOString();
+    db.prepare(`UPDATE sessions SET expires_at = ? WHERE token_hash = ?`).run(
+      nextExpiry,
+      tokenHash
+    );
   }
 
   req.user = {

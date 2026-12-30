@@ -99,7 +99,12 @@ export function UploadView({ onOpenPaper, onGoLibrary }: UploadViewProps) {
 
   const [statusMessage, setStatusMessage] = useState('');
 
-  const uploadSingleFile = (file: File, index: number, total: number): Promise<UploadResultItem[]> => {
+  const uploadSingleFile = (
+    file: File,
+    index: number,
+    onProgress: (index: number, value: number) => void,
+    onStatus: (msg: string) => void
+  ): Promise<UploadResultItem[]> => {
     return new Promise((resolve, reject) => {
       const formData = new FormData();
       if (domain.trim()) {
@@ -116,22 +121,20 @@ export function UploadView({ onOpenPaper, onGoLibrary }: UploadViewProps) {
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable) {
-          const fileUploadFraction = evt.loaded / evt.total;
-          const overall = Math.round(((index + fileUploadFraction * 0.4) / total) * 100);
-          setProgress(overall);
+          onProgress(index, (evt.loaded / evt.total) * 0.35);
         }
       };
 
       xhr.upload.onload = () => {
-        setStatusMessage(`Analyzing paper ${index + 1} of ${total}: "${file.name}" with Gemini AI...`);
-        const overall = Math.round(((index + 0.5) / total) * 100);
-        setProgress(overall);
+        onProgress(index, 0.5);
+        onStatus(`Analyzing "${file.name}" with Gemini AI...`);
       };
 
       xhr.onload = () => {
         try {
           const parsed = JSON.parse(xhr.responseText);
           if (xhr.status >= 200 && xhr.status < 300) {
+            onProgress(index, 1);
             resolve(parsed.results || []);
           } else {
             reject(new Error(parsed.error || `Upload failed for "${file.name}".`));
@@ -156,20 +159,59 @@ export function UploadView({ onOpenPaper, onGoLibrary }: UploadViewProps) {
     setError(null);
     setResults([]);
 
-    const total = selectedFiles.length;
+    const files = [...selectedFiles];
+    const total = files.length;
+    const perFileProgress = new Array<number>(total).fill(0);
     const accumulated: UploadResultItem[] = [];
+    let completed = 0;
+    let nextIndex = 0;
+    const CONCURRENCY = Math.min(3, total);
+
+    const updateProgress = (index: number, value: number) => {
+      perFileProgress[index] = Math.max(perFileProgress[index], value);
+      const avg = perFileProgress.reduce((sum, v) => sum + v, 0) / total;
+      setProgress(Math.max(2, Math.round(avg * 100)));
+    };
 
     try {
-      for (let i = 0; i < total; i++) {
-        const file = selectedFiles[i];
-        setStatusMessage(`Uploading paper ${i + 1} of ${total}: "${file.name}"...`);
-        const fileResults = await uploadSingleFile(file, i, total);
-        accumulated.push(...fileResults);
-        setResults([...accumulated]);
-        setProgress(Math.round(((i + 1) / total) * 100));
-      }
+      setStatusMessage(
+        total === 1
+          ? `Uploading "${files[0].name}"...`
+          : `Uploading and analyzing ${total} papers (${CONCURRENCY} at a time)...`
+      );
+
+      const worker = async () => {
+        while (nextIndex < total) {
+          const i = nextIndex++;
+          const file = files[i];
+          try {
+            const fileResults = await uploadSingleFile(file, i, updateProgress, (msg) => {
+              if (completed < total) {
+                setStatusMessage(
+                  total === 1 ? msg : `${msg} (${completed}/${total} completed)`
+                );
+              }
+            });
+            accumulated.push(...fileResults);
+          } catch (err) {
+            perFileProgress[i] = 1;
+            accumulated.push({
+              filename: file.name,
+              status: 'error',
+              message: err instanceof Error ? err.message : `Upload failed for "${file.name}".`,
+            });
+          } finally {
+            completed++;
+            updateProgress(i, 1);
+            setResults([...accumulated]);
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
       setSelectedFiles([]);
-      setStatusMessage('All papers processed.');
+      setProgress(100);
+      setStatusMessage('All papers processed. File Search indexing continues in the background.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {

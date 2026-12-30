@@ -122,8 +122,9 @@ export async function callModelWithRetryAndFallback(
   const modelsToTry = [PRIMARY_MODEL, FALLBACK_MODEL];
   let lastError: GeminiApiError | null = null;
 
-  for (const modelName of modelsToTry) {
-    const maxAttempts = 2;
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const modelName = modelsToTry[mIdx];
+    const maxAttempts = mIdx === modelsToTry.length - 1 ? 2 : 1;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         return await fn(modelName);
@@ -145,8 +146,8 @@ export async function callModelWithRetryAndFallback(
         }
 
         if (attempt < maxAttempts - 1) {
-          const jitter = Math.floor(Math.random() * 400);
-          const delayMs = 1100 * Math.pow(2, attempt) + jitter;
+          const jitter = Math.floor(Math.random() * 200);
+          const delayMs = 450 + jitter;
           await new Promise((resolve) => setTimeout(resolve, delayMs));
         }
       }
@@ -156,7 +157,7 @@ export async function callModelWithRetryAndFallback(
   throw lastError || new GeminiApiError('Gemini analysis failed.', 502);
 }
 
-function formatPagesForPrompt(pages: ExtractedPage[], maxChars = 65000): string {
+function formatPagesForPrompt(pages: ExtractedPage[], maxChars = 40000): string {
   const blocks = pages
     .filter((p) => p.hasText && p.cleanedText.trim().length > 0)
     .map((p) => `=== PAGE ${p.pageNumber} ===\n${p.cleanedText.trim()}`);

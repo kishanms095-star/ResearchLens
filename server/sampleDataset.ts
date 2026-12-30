@@ -222,7 +222,10 @@ export async function ensureSampleDatasetFiles(): Promise<void> {
   }
 }
 
-export function getFileSha256(filePath: string): string {
-  const buf = fs.readFileSync(filePath);
+export function getBufferSha256(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function getFileSha256(filePath: string): string {
+  return getBufferSha256(fs.readFileSync(filePath));
 }

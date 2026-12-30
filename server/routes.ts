@@ -31,8 +31,15 @@ import {
   SERVER_CONFIG,
   UPLOADS_DIR,
   isPathInside,
+  resolveStoredFilePath,
 } from './config.ts';
-import { getDb, logActivity } from './db.ts';
+import {
+  checkpointDb,
+  getDb,
+  getPaperFileBlob,
+  logActivity,
+  savePaperFileBlob,
+} from './db.ts';
 import { runAcademicEvaluationBenchmark } from './evaluationRunner.ts';
 import {
   GeminiApiError,
@@ -43,14 +50,14 @@ import {
   synthesizeComparisonWithGemini,
 } from './geminiService.ts';
 import { RESEARCH_CHARACTERISTICS } from './nlpExtractor.ts';
-import { indexPaperInFileSearch, semanticSearchWithGemini } from './fileSearchService.ts';
+import { indexPaperInFileSearch, queuePaperIndexingInBackground, semanticSearchWithGemini } from './fileSearchService.ts';
 import { extractPdfDocument } from './pdfExtractor.ts';
 import {
   generateComparisonCsv,
   generateComparisonExcel,
   generateComparisonPdf,
 } from './reportExporter.ts';
-import { SAMPLE_PAPERS, getFileSha256 } from './sampleDataset.ts';
+import { SAMPLE_PAPERS, getBufferSha256, getFileSha256 } from './sampleDataset.ts';
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -216,6 +223,7 @@ export function createApiRouter(): express.Router {
     const { token, expiresAt } = createSession(userId);
     recordLoginAttempt({ userId, username, email, success: true, req });
     logActivity(userId, 'register', 'user', userId, 'Registered new researcher account');
+    checkpointDb();
 
     const user = db
       .prepare(
@@ -598,7 +606,8 @@ export function createApiRouter(): express.Router {
         if (!fs.existsSync(srcPath) || !isPathInside(SAMPLES_DIR, srcPath)) {
           continue;
         }
-        const fileHash = getFileSha256(srcPath);
+        const srcBuffer = fs.readFileSync(srcPath);
+        const fileHash = getBufferSha256(srcBuffer);
         const dup = db
           .prepare(`SELECT id FROM papers WHERE user_id = ? AND file_hash = ?`)
           .get(uid, fileHash);
@@ -609,10 +618,10 @@ export function createApiRouter(): express.Router {
 
         const destFilename = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${spec.filename}`;
         const destPath = path.resolve(UPLOADS_DIR, destFilename);
-        fs.copyFileSync(srcPath, destPath);
-        const fileSize = fs.statSync(destPath).size;
+        fs.writeFileSync(destPath, srcBuffer);
+        const fileSize = srcBuffer.length;
 
-        const extraction = await extractPdfDocument(destPath, spec.filename);
+        const extraction = await extractPdfDocument(destPath, spec.filename, srcBuffer);
         const chars =
           extraction.status === 'extracted'
             ? await extractCharacteristicsWithGemini(extraction.pages, spec.title)
@@ -644,6 +653,7 @@ export function createApiRouter(): express.Router {
           spec.domain
         );
         const paperId = Number(paperInfo.lastInsertRowid);
+        savePaperFileBlob(paperId, srcBuffer);
 
         const insertPage = db.prepare(
           `INSERT INTO paper_pages (paper_id, page_number, raw_text, cleaned_text, char_count, word_count, has_text)
@@ -685,13 +695,12 @@ export function createApiRouter(): express.Router {
             );
           }
 
-          await indexPaperInFileSearch({
+          queuePaperIndexingInBackground({
             userId: uid,
             userEmail: req.user!.email,
             paperId,
             title: spec.title,
             pages: extraction.pages,
-            maxWaitMs: 8000,
           });
         }
 
@@ -700,6 +709,7 @@ export function createApiRouter(): express.Router {
       }
 
       res.json({ loaded, skipped });
+      setImmediate(() => checkpointDb());
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 502;
       res.status(status).json({
@@ -715,6 +725,7 @@ export function createApiRouter(): express.Router {
     const rows = db
       .prepare(
         `SELECT p.*,
+          EXISTS(SELECT 1 FROM paper_files pf WHERE pf.paper_id = p.id) AS has_db_pdf,
           (SELECT COUNT(*) FROM characteristics c WHERE c.paper_id = p.id AND c.verification_status IN ('Supported', 'Verified')) AS supported_count,
           (SELECT COUNT(*) FROM characteristics c WHERE c.paper_id = p.id AND c.verification_status = 'Needs Review') AS review_count,
           (SELECT COUNT(*) FROM characteristics c WHERE c.paper_id = p.id AND c.verification_status = 'Not Found') AS missing_count
@@ -722,8 +733,19 @@ export function createApiRouter(): express.Router {
          WHERE p.user_id = ?
          ORDER BY p.created_at DESC`
       )
-      .all(uid);
-    res.json({ papers: rows });
+      .all(uid) as Array<Record<string, unknown>>;
+
+    const papers = rows.map((row) => {
+      const hasDisk = Boolean(resolveStoredFilePath(UPLOADS_DIR, String(row.stored_path || '')));
+      const hasSample =
+        Number(row.is_sample) === 1 &&
+        Boolean(resolveStoredFilePath(SAMPLES_DIR, path.basename(String(row.filename || ''))));
+      return {
+        ...row,
+        has_pdf: Boolean(row.has_db_pdf) || hasDisk || hasSample,
+      };
+    });
+    res.json({ papers });
   });
 
   router.post(
@@ -785,12 +807,9 @@ export function createApiRouter(): express.Router {
             continue;
           }
 
-          // Validate actual PDF magic bytes before processing
-          const fd = fs.openSync(file.path, 'r');
-          const headerBuf = Buffer.alloc(8);
-          fs.readSync(fd, headerBuf, 0, 8, 0);
-          fs.closeSync(fd);
-          if (!headerBuf.toString('ascii').includes('%PDF-')) {
+          // Read uploaded PDF bytes once and reuse for validation, hashing, extraction, and DB persistence
+          const fileBuffer = fs.readFileSync(file.path);
+          if (fileBuffer.length < 8 || !fileBuffer.subarray(0, 8).toString('ascii').includes('%PDF-')) {
             fs.unlinkSync(file.path);
             results.push({
               filename: file.originalname,
@@ -800,7 +819,7 @@ export function createApiRouter(): express.Router {
             continue;
           }
 
-          const fileHash = getFileSha256(file.path);
+          const fileHash = getBufferSha256(fileBuffer);
           const duplicate = db
             .prepare(`SELECT id, title FROM papers WHERE user_id = ? AND file_hash = ?`)
             .get(uid, fileHash) as { id: number; title: string } | undefined;
@@ -816,7 +835,7 @@ export function createApiRouter(): express.Router {
             continue;
           }
 
-          const extraction = await extractPdfDocument(file.path, file.originalname);
+          const extraction = await extractPdfDocument(file.path, file.originalname, fileBuffer);
           const domainOverride = String(req.body?.domain || '').trim() || 'User Uploaded Research';
 
           let metadata = extraction.metadata;
@@ -853,6 +872,7 @@ export function createApiRouter(): express.Router {
             );
 
           const paperId = Number(paperInfo.lastInsertRowid);
+          savePaperFileBlob(paperId, fileBuffer);
 
           const insertPage = db.prepare(
             `INSERT INTO paper_pages (paper_id, page_number, raw_text, cleaned_text, char_count, word_count, has_text)
@@ -894,13 +914,12 @@ export function createApiRouter(): express.Router {
               );
             }
 
-            await indexPaperInFileSearch({
+            queuePaperIndexingInBackground({
               userId: uid,
               userEmail: req.user!.email,
               paperId,
               title: metadata.title,
               pages: extraction.pages,
-              maxWaitMs: 8000,
             });
           }
 
@@ -933,7 +952,7 @@ export function createApiRouter(): express.Router {
             extractionStatus: extraction.status,
             message:
               extraction.status === 'extracted'
-                ? `Extracted ${extraction.pageCount} pages and ${chars.length} characteristics via Gemini AI.`
+                ? `Extracted ${extraction.pageCount} pages and ${chars.length} characteristics via Gemini AI. File Search indexing continues in the background.`
                 : extraction.errorMessage || 'Uploaded with extraction warning.',
             highlights,
           });
@@ -952,6 +971,7 @@ export function createApiRouter(): express.Router {
       }
 
       res.status(201).json({ results });
+      setImmediate(() => checkpointDb());
     }
   );
 
@@ -1066,14 +1086,26 @@ export function createApiRouter(): express.Router {
 
   router.get('/papers/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const paperId = Number(req.params.id);
+    if (!Number.isInteger(paperId) || paperId <= 0) {
+      res.status(400).json({ error: 'Invalid paper ID.' });
+      return;
+    }
     const db = getDb();
     const paper = db
-      .prepare(`SELECT * FROM papers WHERE id = ? AND user_id = ?`)
-      .get(paperId, req.user!.id);
+      .prepare(
+        `SELECT p.*, EXISTS(SELECT 1 FROM paper_files pf WHERE pf.paper_id = p.id) AS has_db_pdf
+         FROM papers p WHERE p.id = ? AND p.user_id = ?`
+      )
+      .get(paperId, req.user!.id) as Record<string, unknown> | undefined;
     if (!paper) {
       res.status(404).json({ error: 'Research paper not found.' });
       return;
     }
+
+    const hasDisk = Boolean(resolveStoredFilePath(UPLOADS_DIR, String(paper.stored_path || '')));
+    const hasSample =
+      Number(paper.is_sample) === 1 &&
+      Boolean(resolveStoredFilePath(SAMPLES_DIR, path.basename(String(paper.filename || ''))));
 
     const pages = db
       .prepare(`SELECT * FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`)
@@ -1082,29 +1114,205 @@ export function createApiRouter(): express.Router {
       .prepare(`SELECT * FROM characteristics WHERE paper_id = ? ORDER BY id ASC`)
       .all(paperId);
 
-    res.json({ paper, pages, characteristics });
+    res.json({
+      paper: {
+        ...paper,
+        has_pdf: Boolean(paper.has_db_pdf) || hasDisk || hasSample,
+      },
+      pages,
+      characteristics,
+    });
   });
 
   router.get('/papers/:id/pdf', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const paperId = Number(req.params.id);
+    if (!Number.isInteger(paperId) || paperId <= 0) {
+      res.status(400).json({ error: 'Invalid paper ID.' });
+      return;
+    }
     const db = getDb();
     const paper = db
-      .prepare(`SELECT filename, stored_path FROM papers WHERE id = ? AND user_id = ?`)
-      .get(paperId, req.user!.id) as { filename: string; stored_path: string } | undefined;
+      .prepare(`SELECT id, filename, stored_path, is_sample FROM papers WHERE id = ? AND user_id = ?`)
+      .get(paperId, req.user!.id) as
+      | { id: number; filename: string; stored_path: string; is_sample: number }
+      | undefined;
 
     if (!paper) {
-      res.status(404).json({ error: 'Research paper not found.' });
-      return;
-    }
-    if (!isPathInside(UPLOADS_DIR, paper.stored_path) || !fs.existsSync(paper.stored_path)) {
-      res.status(404).json({ error: 'Stored PDF file could not be located on disk.' });
+      res.status(404).json({ error: 'Research paper not found.', code: 'PAPER_NOT_FOUND' });
       return;
     }
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${paper.filename.replace(/"/g, '')}"`);
-    fs.createReadStream(paper.stored_path).pipe(res);
+    const safeFilename = paper.filename.replace(/[\r\n"]/g, '_');
+
+    // 1. Try disk path (handles moved working directories via basename fallback)
+    const diskPath = resolveStoredFilePath(UPLOADS_DIR, paper.stored_path);
+    if (diskPath) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      fs.createReadStream(diskPath).pipe(res);
+      return;
+    }
+
+    // 2. Fallback to persistent PDF bytes stored in SQLite (and self-heal disk copy)
+    const dbBlob = getPaperFileBlob(paperId);
+    if (dbBlob && dbBlob.byteLength > 0) {
+      try {
+        const healName = path.basename(paper.stored_path || `${paperId}_${safeFilename}`);
+        const healPath = path.resolve(UPLOADS_DIR, healName);
+        if (isPathInside(UPLOADS_DIR, healPath) && !fs.existsSync(healPath)) {
+          fs.writeFileSync(healPath, dbBlob);
+        }
+      } catch {
+        // Serving directly from SQLite still succeeds even if disk is read-only
+      }
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(dbBlob);
+      return;
+    }
+
+    // 3. Fallback to bundled sample PDF if this is a sample paper (and self-heal DB + disk)
+    if (paper.is_sample === 1) {
+      const samplePath = resolveStoredFilePath(SAMPLES_DIR, path.basename(paper.filename));
+      if (samplePath) {
+        const sampleBuf = fs.readFileSync(samplePath);
+        try {
+          savePaperFileBlob(paperId, sampleBuf);
+          const healName = path.basename(paper.stored_path || `${paperId}_${safeFilename}`);
+          const healPath = path.resolve(UPLOADS_DIR, healName);
+          if (isPathInside(UPLOADS_DIR, healPath)) {
+            fs.writeFileSync(healPath, sampleBuf);
+          }
+        } catch {
+          // Non-fatal
+        }
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.send(sampleBuf);
+        return;
+      }
+    }
+
+    // 4. Genuinely missing legacy PDF: return a structured actionable error
+    res.status(404).json({
+      error:
+        'The original PDF file for this older upload is no longer available in server storage. All extracted text, evidence quotes, and comparisons are still preserved—re-upload the source PDF below to restore the page preview.',
+      code: 'PDF_FILE_MISSING',
+      canReupload: true,
+      filename: paper.filename,
+    });
   });
+
+  router.post(
+    '/papers/:id/pdf',
+    requireAuth,
+    (req: Request, res: Response, next) => {
+      upload.single('file')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'PDF upload error.' });
+          return;
+        }
+        next();
+      });
+    },
+    (req: AuthenticatedRequest, res: Response) => {
+      const paperId = Number(req.params.id);
+      const file = req.file;
+      if (!Number.isInteger(paperId) || paperId <= 0) {
+        if (file && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        res.status(400).json({ error: 'Invalid paper ID.' });
+        return;
+      }
+      if (!file) {
+        res.status(400).json({ error: 'Please select a PDF file to re-attach.' });
+        return;
+      }
+      if (!isPathInside(UPLOADS_DIR, file.path)) {
+        if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        res.status(400).json({ error: 'Invalid upload path.' });
+        return;
+      }
+
+      const db = getDb();
+      const paper = db
+        .prepare(`SELECT id, title, stored_path FROM papers WHERE id = ? AND user_id = ?`)
+        .get(paperId, req.user!.id) as
+        | { id: number; title: string; stored_path: string }
+        | undefined;
+
+      if (!paper) {
+        if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
+        res.status(404).json({ error: 'Research paper not found.' });
+        return;
+      }
+
+      try {
+        const buf = fs.readFileSync(file.path);
+        if (!buf.subarray(0, 8).toString('ascii').includes('%PDF-')) {
+          fs.unlinkSync(file.path);
+          res.status(400).json({ error: 'Invalid PDF file content (%PDF- header missing).' });
+          return;
+        }
+
+        const fileHash = crypto.createHash('sha256').update(buf).digest('hex');
+        const duplicate = db
+          .prepare(`SELECT id, title FROM papers WHERE user_id = ? AND file_hash = ? AND id != ?`)
+          .get(req.user!.id, fileHash, paperId) as { id: number; title: string } | undefined;
+
+        if (duplicate) {
+          fs.unlinkSync(file.path);
+          res.status(409).json({
+            error: `This PDF already matches another paper in your library ("${duplicate.title}").`,
+          });
+          return;
+        }
+
+        savePaperFileBlob(paperId, buf);
+        db.prepare(
+          `UPDATE papers
+           SET stored_path = ?, file_hash = ?, file_size = ?, updated_at = datetime('now')
+           WHERE id = ? AND user_id = ?`
+        ).run(file.path, fileHash, buf.byteLength, paperId, req.user!.id);
+
+        if (
+          paper.stored_path &&
+          path.resolve(paper.stored_path) !== path.resolve(file.path) &&
+          isPathInside(UPLOADS_DIR, paper.stored_path) &&
+          fs.existsSync(paper.stored_path)
+        ) {
+          try {
+            fs.unlinkSync(paper.stored_path);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+
+        checkpointDb();
+        logActivity(
+          req.user!.id,
+          'restore_pdf',
+          'paper',
+          paperId,
+          `Re-uploaded source PDF for "${paper.title}"`
+        );
+        res.json({ ok: true, has_pdf: true, file_size: buf.byteLength });
+      } catch (err) {
+        if (fs.existsSync(file.path)) {
+          try {
+            fs.unlinkSync(file.path);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to store re-uploaded PDF.',
+        });
+      }
+    }
+  );
 
   router.patch('/papers/:id/metadata', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const paperId = Number(req.params.id);
@@ -1239,6 +1447,7 @@ export function createApiRouter(): express.Router {
         // Ignore filesystem unlink errors after DB deletion
       }
     }
+    checkpointDb();
     logActivity(req.user!.id, 'delete_paper', 'paper', paperId, `Deleted "${paper.title}"`);
     res.json({ ok: true });
   });

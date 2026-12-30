@@ -11,7 +11,9 @@ export const SAMPLES_DIR = path.resolve(DATA_DIR, 'samples');
 export const DB_PATH = path.resolve(DATA_DIR, 'researchlens.db');
 
 export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB per PDF
-export const SESSION_TTL_HOURS = 24;
+const parsedSessionHours = Number(process.env.SESSION_TTL_HOURS);
+export const SESSION_TTL_HOURS =
+  Number.isFinite(parsedSessionHours) && parsedSessionHours >= 1 ? parsedSessionHours : 24 * 7;
 
 export const SERVER_CONFIG = {
   port: Number(process.env.PORT || 3000),
@@ -39,4 +41,23 @@ export function isPathInside(baseDir: string, targetPath: string): boolean {
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(targetPath);
   return resolvedTarget === resolvedBase || resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
+/**
+ * Resolves a stored file path safely inside baseDir, falling back to basename
+ * lookup inside baseDir in case the project directory moved between restarts.
+ */
+export function resolveStoredFilePath(baseDir: string, storedPath: string): string | null {
+  if (!storedPath) return null;
+  if (isPathInside(baseDir, storedPath) && fs.existsSync(storedPath)) {
+    return path.resolve(storedPath);
+  }
+  const baseName = path.basename(storedPath);
+  if (baseName && baseName !== '.' && baseName !== '..') {
+    const candidate = path.resolve(baseDir, baseName);
+    if (isPathInside(baseDir, candidate) && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }
