@@ -142,6 +142,7 @@ function loadPaperForComparison(paperId: number, userId: number): PaperCompariso
 
 export function createApiRouter(): express.Router {
   const router = express.Router();
+  const inFlightUploads = new Set<string>();
 
   router.get('/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'ResearchLens' });
@@ -800,6 +801,7 @@ export function createApiRouter(): express.Router {
       }> = [];
 
       for (const file of files) {
+        let currentFileHash: string | null = null;
         try {
           if (!isPathInside(UPLOADS_DIR, file.path)) {
             fs.unlinkSync(file.path);
@@ -820,6 +822,7 @@ export function createApiRouter(): express.Router {
           }
 
           const fileHash = getBufferSha256(fileBuffer);
+          currentFileHash = fileHash;
           const duplicate = db
             .prepare(`SELECT id, title FROM papers WHERE user_id = ? AND file_hash = ?`)
             .get(uid, fileHash) as { id: number; title: string } | undefined;
@@ -835,137 +838,178 @@ export function createApiRouter(): express.Router {
             continue;
           }
 
-          const extraction = await extractPdfDocument(file.path, file.originalname, fileBuffer);
-          const domainOverride = String(req.body?.domain || '').trim() || 'User Uploaded Research';
-
-          let metadata = extraction.metadata;
-          let chars: Awaited<ReturnType<typeof extractCharacteristicsWithGemini>> = [];
-          if (extraction.status === 'extracted') {
-            const aiResult = await extractPaperWithGemini(extraction.pages, metadata);
-            metadata = aiResult.metadata;
-            chars = aiResult.characteristics;
+          const uploadKey = `${uid}:${fileHash}`;
+          if (inFlightUploads.has(uploadKey)) {
+            fs.unlinkSync(file.path);
+            results.push({
+              filename: file.originalname,
+              status: 'duplicate',
+              message: 'This PDF is already being uploaded and analyzed right now.',
+            });
+            continue;
           }
 
-          const paperInfo = db
-            .prepare(
-              `INSERT INTO papers (
-                user_id, filename, stored_path, file_hash, file_size, is_sample,
-                extraction_status, extraction_error, page_count,
-                title, authors, publication_year, abstract, domain, metadata_needs_review
-              ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .run(
-              uid,
-              file.originalname,
-              file.path,
-              fileHash,
-              file.size,
-              extraction.status,
-              extraction.errorMessage || null,
-              extraction.pageCount,
-              metadata.title,
-              metadata.authors,
-              metadata.publicationYear,
-              metadata.abstract,
-              domainOverride,
-              metadata.needsReview ? 1 : 0
-            );
+          inFlightUploads.add(uploadKey);
+          try {
+            const extraction = await extractPdfDocument(file.path, file.originalname, fileBuffer);
+            const domainOverride = String(req.body?.domain || '').trim() || 'User Uploaded Research';
 
-          const paperId = Number(paperInfo.lastInsertRowid);
-          savePaperFileBlob(paperId, fileBuffer);
+            let metadata = extraction.metadata;
+            let chars: Awaited<ReturnType<typeof extractCharacteristicsWithGemini>> = [];
+            if (extraction.status === 'extracted') {
+              const aiResult = await extractPaperWithGemini(extraction.pages, metadata);
+              metadata = aiResult.metadata;
+              chars = aiResult.characteristics;
+            }
 
-          const insertPage = db.prepare(
-            `INSERT INTO paper_pages (paper_id, page_number, raw_text, cleaned_text, char_count, word_count, has_text)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`
-          );
-          for (const page of extraction.pages) {
-            insertPage.run(
-              paperId,
-              page.pageNumber,
-              page.rawText,
-              page.cleanedText,
-              page.charCount,
-              page.wordCount,
-              page.hasText ? 1 : 0
-            );
-          }
+            const paperInfo = db
+              .prepare(
+                `INSERT INTO papers (
+                  user_id, filename, stored_path, file_hash, file_size, is_sample,
+                  extraction_status, extraction_error, page_count,
+                  title, authors, publication_year, abstract, domain, metadata_needs_review
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+              .run(
+                uid,
+                file.originalname,
+                file.path,
+                fileHash,
+                file.size,
+                extraction.status,
+                extraction.errorMessage || null,
+                extraction.pageCount,
+                metadata.title,
+                metadata.authors,
+                metadata.publicationYear,
+                metadata.abstract,
+                domainOverride,
+                metadata.needsReview ? 1 : 0
+              );
 
-          if (extraction.status === 'extracted') {
-            const insertChar = db.prepare(
-              `INSERT INTO characteristics (
-                paper_id, field_key, field_label, extracted_value, supporting_evidence,
-                page_number, section_heading, extraction_method, is_inferred,
-                verification_status, confidence_score
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            const paperId = Number(paperInfo.lastInsertRowid);
+            savePaperFileBlob(paperId, fileBuffer);
+
+            const insertPage = db.prepare(
+              `INSERT INTO paper_pages (paper_id, page_number, raw_text, cleaned_text, char_count, word_count, has_text)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`
             );
-            for (const ch of chars) {
-              insertChar.run(
+            for (const page of extraction.pages) {
+              insertPage.run(
                 paperId,
-                ch.fieldKey,
-                ch.fieldLabel,
-                ch.extractedValue,
-                ch.supportingEvidence || null,
-                ch.pageNumber,
-                ch.sectionHeading,
-                ch.extractionMethod,
-                ch.isInferred ? 1 : 0,
-                ch.verificationStatus,
-                ch.confidenceScore
+                page.pageNumber,
+                page.rawText,
+                page.cleanedText,
+                page.charCount,
+                page.wordCount,
+                page.hasText ? 1 : 0
               );
             }
 
-            queuePaperIndexingInBackground({
-              userId: uid,
-              userEmail: req.user!.email,
+            if (extraction.status === 'extracted') {
+              const insertChar = db.prepare(
+                `INSERT INTO characteristics (
+                  paper_id, field_key, field_label, extracted_value, supporting_evidence,
+                  page_number, section_heading, extraction_method, is_inferred,
+                  verification_status, confidence_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              );
+              for (const ch of chars) {
+                insertChar.run(
+                  paperId,
+                  ch.fieldKey,
+                  ch.fieldLabel,
+                  ch.extractedValue,
+                  ch.supportingEvidence || null,
+                  ch.pageNumber,
+                  ch.sectionHeading,
+                  ch.extractionMethod,
+                  ch.isInferred ? 1 : 0,
+                  ch.verificationStatus,
+                  ch.confidenceScore
+                );
+              }
+
+              queuePaperIndexingInBackground({
+                userId: uid,
+                userEmail: req.user!.email,
+                paperId,
+                title: metadata.title,
+                pages: extraction.pages,
+              });
+            }
+
+            logActivity(
+              uid,
+              'upload_paper',
+              'paper',
               paperId,
-              title: metadata.title,
-              pages: extraction.pages,
+              `Uploaded "${file.originalname}" (${extraction.status})`
+            );
+
+            const highlights = chars
+              .filter((ch) => ch.verificationStatus !== 'Not Found')
+              .map((ch) => ({
+                fieldKey: ch.fieldKey,
+                fieldLabel: ch.fieldLabel,
+                extractedValue: ch.extractedValue,
+                supportingEvidence: ch.supportingEvidence,
+                pageNumber: ch.pageNumber,
+                sectionHeading: ch.sectionHeading,
+                confidenceScore: ch.confidenceScore,
+                verificationStatus: ch.verificationStatus,
+              }));
+
+            results.push({
+              filename: file.originalname,
+              status: 'created',
+              paperId,
+              paperTitle: metadata.title,
+              extractionStatus: extraction.status,
+              message:
+                extraction.status === 'extracted'
+                  ? `Extracted ${extraction.pageCount} pages and ${chars.length} characteristics via Gemini AI. File Search indexing continues in the background.`
+                  : extraction.errorMessage || 'Uploaded with extraction warning.',
+              highlights,
             });
+          } finally {
+            inFlightUploads.delete(uploadKey);
           }
-
-          logActivity(
-            uid,
-            'upload_paper',
-            'paper',
-            paperId,
-            `Uploaded "${file.originalname}" (${extraction.status})`
-          );
-
-          const highlights = chars
-            .filter((ch) => ch.verificationStatus !== 'Not Found')
-            .map((ch) => ({
-              fieldKey: ch.fieldKey,
-              fieldLabel: ch.fieldLabel,
-              extractedValue: ch.extractedValue,
-              supportingEvidence: ch.supportingEvidence,
-              pageNumber: ch.pageNumber,
-              sectionHeading: ch.sectionHeading,
-              confidenceScore: ch.confidenceScore,
-              verificationStatus: ch.verificationStatus,
-            }));
-
-          results.push({
-            filename: file.originalname,
-            status: 'created',
-            paperId,
-            paperTitle: metadata.title,
-            extractionStatus: extraction.status,
-            message:
-              extraction.status === 'extracted'
-                ? `Extracted ${extraction.pageCount} pages and ${chars.length} characteristics via Gemini AI. File Search indexing continues in the background.`
-                : extraction.errorMessage || 'Uploaded with extraction warning.',
-            highlights,
-          });
         } catch (err) {
           if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
           if (err instanceof GeminiApiError && (err.statusCode === 400 || err.statusCode === 403)) {
             res.status(err.statusCode).json({ error: err.message });
             return;
           }
+          const msg = err instanceof Error ? err.message : 'Processing failed.';
+          if (/UNIQUE constraint failed:\s*papers\.user_id,\s*papers\.file_hash/i.test(msg)) {
+            let existingId: number | undefined;
+            let existingTitle: string | undefined;
+            if (currentFileHash) {
+              try {
+                const row = db
+                  .prepare(`SELECT id, title FROM papers WHERE user_id = ? AND file_hash = ?`)
+                  .get(uid, currentFileHash) as { id: number; title: string } | undefined;
+                existingId = row?.id;
+                existingTitle = row?.title;
+              } catch {
+                // ignore lookup failure
+              }
+            }
+            results.push({
+              filename: file.originalname,
+              status: 'duplicate',
+              paperId: existingId,
+              message: existingTitle
+                ? `Duplicate file detected (already saved as "${existingTitle}").`
+                : 'This PDF is already in your Paper Library.',
+            });
+            continue;
+          }
           results.push({
             filename: file.originalname,
             status: 'error',
-            message: err instanceof Error ? err.message : 'Processing failed.',
+            message: msg,
           });
         }
       }

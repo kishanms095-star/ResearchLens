@@ -28,9 +28,9 @@ const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 export function getGeminiApiKey(): string {
   const raw = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
   const key = raw.replace(/^['"]|['"]$/g, '').trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') {
+  if (!key || key === 'MY_GEMINI_API_KEY' || key === 'paste-your-actual-gemini-api-key-here') {
     throw new GeminiApiError(
-      'Gemini API key is not configured. Please add your GEMINI_API_KEY in the Settings > Secrets panel.',
+      'Gemini API key is not configured. Add a valid GEMINI_API_KEY in Settings > Secrets (or in your local .env file, then restart npm run dev).',
       400
     );
   }
@@ -81,7 +81,7 @@ function classifyGeminiError(err: unknown): GeminiApiError {
 
   if (status === 403 || /PERMISSION_DENIED/i.test(rawMsg) || status === 401) {
     return new GeminiApiError(
-      'Gemini API permission denied (403). Please verify your GEMINI_API_KEY in the Settings > Secrets panel.',
+      'Gemini API permission denied (403). Verify your GEMINI_API_KEY in Settings > Secrets (or in your local .env file, then restart npm run dev).',
       403
     );
   }
@@ -90,7 +90,7 @@ function classifyGeminiError(err: unknown): GeminiApiError {
     /API_KEY_INVALID|API key not valid/i.test(rawMsg)
   ) {
     return new GeminiApiError(
-      'The configured GEMINI_API_KEY is invalid. Please check or replace it in the Settings > Secrets panel.',
+      'The configured GEMINI_API_KEY is invalid. Replace it with a valid key from Google AI Studio in Settings > Secrets (or in your local .env file, then restart npm run dev).',
       400
     );
   }
