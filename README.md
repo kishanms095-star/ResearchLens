@@ -1,5 +1,5 @@
 # ResearchLens: A Comparative Analysis of Research Papers Using an Evidence-Based Framework
-
+Live Demo of the project:- https://researchlens-jqx0.onrender.com
 ResearchLens is a local-first academic literature analysis platform that extracts structured research characteristics from uploaded PDF manuscripts, traces every extracted claim to its exact verbatim passage and PDF page number, compares multiple papers systematically, identifies grounded research gaps, visualizes corpus patterns, and exports formatted academic reports.
 
 ## Main Features
