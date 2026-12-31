@@ -5,7 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { SERVER_CONFIG, ensureDirectories } from './server/config.ts';
-import { checkpointDb, getDb } from './server/db.ts';
+import { closeDb, initDb } from './server/db.ts';
 import { createApiRouter } from './server/routes.ts';
 import { ensureSampleDatasetFiles } from './server/sampleDataset.ts';
 
@@ -25,7 +25,14 @@ function getLocalNetworkUrls(port: number): string[] {
 
 async function startServer(): Promise<void> {
   ensureDirectories();
-  getDb();
+  try {
+    await initDb();
+  } catch (err) {
+    console.error(
+      'Database initialization warning (will retry on incoming request):',
+      err instanceof Error ? err.message : err
+    );
+  }
   await ensureSampleDatasetFiles();
 
   const app = express();
@@ -60,8 +67,9 @@ async function startServer(): Promise<void> {
   });
 
   const handleShutdown = () => {
-    checkpointDb();
-    server.close(() => process.exit(0));
+    void closeDb().finally(() => {
+      server.close(() => process.exit(0));
+    });
   };
   process.on('SIGINT', handleShutdown);
   process.on('SIGTERM', handleShutdown);
