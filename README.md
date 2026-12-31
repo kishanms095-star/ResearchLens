@@ -49,7 +49,7 @@ The server binds to `0.0.0.0:3000` and logs the laptop's LAN IPv4 address on sta
 1. Connect your Android phone and Windows laptop to the same Wi-Fi network.
 2. On Windows, allow inbound TCP traffic on port `3000` for **Private Networks** in Windows Defender Firewall (`New-NetFirewallRule -DisplayName "ResearchLens Port 3000" -Direction Inbound -LocalPort 3000 -Protocol TCP -Action Allow -Profile Private`).
 3. Open Chrome on Android and navigate to the LAN URL shown in the terminal. Authentication and user-level isolation remain enforced for all network clients.
-
+project can be seen 
 ## Database Location
 
 - Persistent SQLite database: `data/researchlens.db`
@@ -63,6 +63,7 @@ The server binds to `0.0.0.0:3000` and logs the laptop's LAN IPv4 address on sta
 npm run lint
 npm run build
 npx tsx tests/e2e_api_test.ts
+
 ```
 
 ## Troubleshooting
