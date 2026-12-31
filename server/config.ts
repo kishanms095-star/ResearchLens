@@ -27,6 +27,14 @@ export const SERVER_CONFIG = {
       process.env.SMTP_USER?.trim() &&
       process.env.SMTP_PASS?.trim()
   ),
+  databaseUrl: (process.env.DATABASE_URL || '').trim(),
+  supabaseUrl: (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+  supabaseSecretKey: (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim(),
+  supabaseStorageBucket: (process.env.SUPABASE_STORAGE_BUCKET || 'ResearchLens').trim(),
 };
 
 export function ensureDirectories(): void {

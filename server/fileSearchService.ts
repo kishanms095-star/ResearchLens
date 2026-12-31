@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { PROCESSED_DIR, isPathInside } from './config.ts';
-import { getDb } from './db.ts';
+import { getDb, utcNowString } from './db.ts';
 import {
   GeminiApiError,
   callModelWithRetryAndFallback,
@@ -28,10 +28,11 @@ export async function getOrCreateUserFileSearchStore(
   userEmail: string,
   aiClient?: GoogleGenAI
 ): Promise<string> {
-  const db = getDb();
-  const row = db
-    .prepare(`SELECT file_search_store_name FROM users WHERE id = ?`)
-    .get(userId) as { file_search_store_name: string | null } | undefined;
+  const db = await getDb();
+  const row = await db.queryOne<{ file_search_store_name: string | null }>(
+    `SELECT file_search_store_name FROM users WHERE id = ?`,
+    [userId]
+  );
 
   if (row?.file_search_store_name) {
     return row.file_search_store_name;
@@ -49,7 +50,7 @@ export async function getOrCreateUserFileSearchStore(
     throw new GeminiApiError('Gemini File Search failed to create a document store.', 502);
   }
 
-  db.prepare(`UPDATE users SET file_search_store_name = ? WHERE id = ?`).run(store.name, userId);
+  await db.execute(`UPDATE users SET file_search_store_name = ? WHERE id = ?`, [store.name, userId]);
   return store.name;
 }
 
@@ -82,7 +83,7 @@ export async function indexPaperInFileSearch(params: {
   }
 
   const job = (async () => {
-    const db = getDb();
+    const db = await getDb();
     const ai = createGeminiClient();
     const maxWaitMs = params.maxWaitMs ?? 15000;
 
@@ -90,9 +91,10 @@ export async function indexPaperInFileSearch(params: {
       const storeName = await getOrCreateUserFileSearchStore(params.userId, params.userEmail, ai);
       const transcript = buildPageTaggedTranscript(params.title, params.paperId, params.pages);
       if (!transcript.trim()) {
-        db.prepare(
-          `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`
-        ).run('No extractable text available for File Search indexing.', params.paperId, params.userId);
+        await db.execute(
+          `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`,
+          ['No extractable text available for File Search indexing.', params.paperId, params.userId]
+        );
         return { storeName, documentName: null, status: 'failed' as const, error: 'No extractable text.' };
       }
 
@@ -102,9 +104,10 @@ export async function indexPaperInFileSearch(params: {
       }
       fs.writeFileSync(transcriptPath, transcript, 'utf8');
 
-      db.prepare(
-        `UPDATE papers SET file_search_status = 'indexing', file_search_error = NULL WHERE id = ? AND user_id = ?`
-      ).run(params.paperId, params.userId);
+      await db.execute(
+        `UPDATE papers SET file_search_status = 'indexing', file_search_error = NULL WHERE id = ? AND user_id = ?`,
+        [params.paperId, params.userId]
+      );
 
       let operation = await ai.fileSearchStores.uploadToFileSearchStore({
         file: transcriptPath,
@@ -128,18 +131,20 @@ export async function indexPaperInFileSearch(params: {
       const documentName = operation.response?.documentName || operation.name || null;
       const finalStatus: 'indexed' | 'indexing' = operation.done ? 'indexed' : 'indexing';
 
-      db.prepare(
+      await db.execute(
         `UPDATE papers
-         SET file_search_doc_name = ?, file_search_status = ?, file_search_error = NULL, updated_at = datetime('now')
-         WHERE id = ? AND user_id = ?`
-      ).run(documentName, finalStatus, params.paperId, params.userId);
+         SET file_search_doc_name = ?, file_search_status = ?, file_search_error = NULL, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+        [documentName, finalStatus, utcNowString(), params.paperId, params.userId]
+      );
 
       return { storeName, documentName, status: finalStatus };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'File Search indexing error.';
-      db.prepare(
-        `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`
-      ).run(msg, params.paperId, params.userId);
+      await db.execute(
+        `UPDATE papers SET file_search_status = 'failed', file_search_error = ? WHERE id = ? AND user_id = ?`,
+        [msg, params.paperId, params.userId]
+      );
       return { storeName: '', documentName: null, status: 'failed' as const, error: msg };
     }
   })();
@@ -159,17 +164,17 @@ export function queuePaperIndexingInBackground(params: {
   title: string;
   pages: ExtractedPage[];
 }): void {
-  const db = getDb();
-  try {
-    db.prepare(
-      `UPDATE papers SET file_search_status = 'indexing', file_search_error = NULL WHERE id = ? AND user_id = ?`
-    ).run(params.paperId, params.userId);
-  } catch {
-    // Non-fatal if DB write fails; semantic search will re-index on demand
-  }
-
-  setImmediate(() => {
-    void indexPaperInFileSearch({ ...params, maxWaitMs: 20000 }).catch(() => {
+  setImmediate(async () => {
+    try {
+      const db = await getDb();
+      await db.execute(
+        `UPDATE papers SET file_search_status = 'indexing', file_search_error = NULL WHERE id = ? AND user_id = ?`,
+        [params.paperId, params.userId]
+      );
+    } catch {
+      // Non-fatal; semantic search will re-index on demand
+    }
+    await indexPaperInFileSearch({ ...params, maxWaitMs: 20000 }).catch(() => {
       // Status/error is persisted inside indexPaperInFileSearch
     });
   });
@@ -199,23 +204,22 @@ export async function semanticSearchWithGemini(params: {
   query: string;
   paperId?: number;
 }): Promise<SemanticSearchResultValidated> {
-  const db = getDb();
+  const db = await getDb();
   const ai = createGeminiClient();
   const storeName = await getOrCreateUserFileSearchStore(params.userId, params.userEmail, ai);
 
-  const userPapers = db
-    .prepare(
-      `SELECT id, title, extraction_status, file_search_status
-       FROM papers
-       WHERE user_id = ? AND extraction_status = 'extracted'
-       ${params.paperId ? 'AND id = ?' : ''}`
-    )
-    .all(...(params.paperId ? [params.userId, params.paperId] : [params.userId])) as Array<{
+  const userPapers = await db.queryAll<{
     id: number;
     title: string;
     extraction_status: string;
     file_search_status: string;
-  }>;
+  }>(
+    `SELECT id, title, extraction_status, file_search_status
+     FROM papers
+     WHERE user_id = ? AND extraction_status = 'extracted'
+     ${params.paperId ? 'AND id = ?' : ''}`,
+    params.paperId ? [params.userId, params.paperId] : [params.userId]
+  );
 
   if (userPapers.length === 0) {
     throw new GeminiApiError(
@@ -229,16 +233,14 @@ export async function semanticSearchWithGemini(params: {
   // Ensure any unindexed extracted papers in scope are uploaded to Gemini File Search first
   for (const p of userPapers) {
     if (p.file_search_status !== 'indexed') {
-      const pageRows = db
-        .prepare(`SELECT * FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`)
-        .all(p.id) as Array<{
+      const pageRows = await db.queryAll<{
         page_number: number;
         raw_text: string;
         cleaned_text: string;
         char_count: number;
         word_count: number;
         has_text: number;
-      }>;
+      }>(`SELECT * FROM paper_pages WHERE paper_id = ? ORDER BY page_number ASC`, [p.id]);
       const mapped: ExtractedPage[] = pageRows.map((pg) => ({
         pageNumber: pg.page_number,
         rawText: pg.raw_text,
